@@ -1,10 +1,15 @@
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::path::Path;
+use std::time::Duration;
 
-use anyhow::{Result, ensure};
-use rusqlite::{Connection, params};
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{Connection, OpenFlags, params};
 
 use crate::module::Scan;
+
+const SCHEMA_VERSION: i64 = 1;
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Store(Connection);
 
@@ -14,29 +19,38 @@ pub struct Due {
     pub at: i64,
 }
 
+/// The most recent run of a module, as persisted in the schedule database.
+pub struct LastRun {
+    pub at: i64,
+    pub status: String,
+    pub duration_ms: Option<i64>,
+    pub error: Option<String>,
+}
+
+/// What a finished job should record for its module.
+pub struct RunRecord<'a> {
+    pub started: i64,
+    pub status: &'a str,
+    pub duration_ms: i64,
+    pub error: Option<&'a str>,
+}
+
 impl Store {
     pub fn open(path: &Path, directory: &Path) -> Result<Self> {
         let db = Connection::open(path)?;
-        db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS config (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                directory BLOB NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS schedules (
-                name TEXT PRIMARY KEY NOT NULL,
-                digest TEXT NOT NULL,
-                next_at INTEGER
-            );
-            CREATE INDEX IF NOT EXISTS schedules_due ON schedules(next_at, name);",
+        db.busy_timeout(BUSY_TIMEOUT)?;
+        migrate(&db, directory)?;
+        let identity = directory_identity(directory);
+        db.execute(
+            "INSERT OR IGNORE INTO config VALUES (1, ?1)",
+            params![identity],
         )?;
-        let directory = directory.as_os_str().as_encoded_bytes();
-        db.execute("INSERT OR IGNORE INTO config VALUES (1, ?1)", [directory])?;
         let configured: Vec<u8> =
             db.query_row("SELECT directory FROM config WHERE id = 1", [], |r| {
                 r.get(0)
             })?;
         ensure!(
-            configured == directory,
+            configured == identity,
             "this state directory belongs to a different modules directory"
         );
         Ok(Self(db))
@@ -86,19 +100,173 @@ impl Store {
         Ok(None)
     }
 
-    // Persist the claim before running module code.
-    pub fn claim(&self, due: &Due, next_at: Option<i64>) -> Result<()> {
+    // Persist the claim before running module code. A mismatch only means the row changed.
+    pub fn claim(&self, due: &Due, next_at: Option<i64>) -> Result<bool> {
         let changes = self.0.execute(
             "UPDATE schedules SET next_at = ?1 WHERE name = ?2 AND digest = ?3 AND next_at = ?4",
             params![next_at, due.name, due.digest, due.at],
         )?;
-        ensure!(
-            changes == 1,
-            "schedule changed before dispatch for {:?}",
-            due.name
-        );
+        Ok(changes == 1)
+    }
+
+    pub fn delete(&self, name: &str) -> Result<()> {
+        self.0
+            .execute("DELETE FROM schedules WHERE name = ?1", [name])?;
         Ok(())
     }
+
+    pub fn record_run(&self, name: &str, run: &RunRecord<'_>) -> Result<()> {
+        self.0.execute(
+            "UPDATE schedules SET last_run = ?1, last_status = ?2, last_duration_ms = ?3,
+             last_error = ?4 WHERE name = ?5",
+            params![run.started, run.status, run.duration_ms, run.error, name],
+        )?;
+        Ok(())
+    }
+}
+
+/// Reads run history without taking the state lock, so `--check` can run beside the daemon.
+pub fn read_history(path: &Path) -> Result<BTreeMap<String, LastRun>> {
+    if !path.exists() {
+        return Ok(BTreeMap::new());
+    }
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| format!("open {}", path.display()))?;
+    db.busy_timeout(BUSY_TIMEOUT)?;
+    let mut query = db.prepare(
+        "SELECT name, last_run, last_status, last_duration_ms, last_error
+         FROM schedules WHERE last_run IS NOT NULL",
+    )?;
+    let rows = query.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            LastRun {
+                at: row.get(1)?,
+                status: row.get(2)?,
+                duration_ms: row.get(3)?,
+                error: row.get(4)?,
+            },
+        ))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn migrate(db: &Connection, directory: &Path) -> Result<()> {
+    let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    match version {
+        0 => {
+            db.execute_batch(
+                "CREATE TABLE IF NOT EXISTS config (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    directory BLOB NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS schedules (
+                    name TEXT PRIMARY KEY NOT NULL,
+                    digest TEXT NOT NULL,
+                    next_at INTEGER,
+                    last_run INTEGER,
+                    last_status TEXT,
+                    last_duration_ms INTEGER,
+                    last_error TEXT
+                );
+                CREATE INDEX IF NOT EXISTS schedules_due ON schedules(next_at, name);",
+            )?;
+            // Earlier releases created the schedules table without the run history columns.
+            for (column, definition) in [
+                ("last_run", "INTEGER"),
+                ("last_status", "TEXT"),
+                ("last_duration_ms", "INTEGER"),
+                ("last_error", "TEXT"),
+            ] {
+                if !has_column(db, "schedules", column)? {
+                    db.execute_batch(&format!(
+                        "ALTER TABLE schedules ADD COLUMN {column} {definition}"
+                    ))?;
+                }
+            }
+            // Rewrite a legacy directory identity, which used the unstable
+            // `OsStr::as_encoded_bytes` encoding, to the new stable format.
+            db.execute(
+                "UPDATE config SET directory = ?1 WHERE id = 1 AND directory = ?2",
+                params![directory_identity(directory), legacy_identity(directory)],
+            )?;
+            db.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
+        SCHEMA_VERSION => {}
+        version => bail!(
+            "state database schema version {version} is newer than this daemon supports \
+             ({SCHEMA_VERSION})"
+        ),
+    }
+    Ok(())
+}
+
+fn has_column(db: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut query = db.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(1)? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A fixed, platform-tagged encoding of the watched directory.
+///
+/// `OsStr::as_encoded_bytes` is explicitly unspecified, so the value is derived
+/// from the platform's stable byte representation instead.
+fn directory_identity(directory: &Path) -> Vec<u8> {
+    let mut identity = b"moduled-directory-v1\0".to_vec();
+    identity.extend(os_identity(directory.as_os_str()));
+    identity
+}
+
+#[cfg(unix)]
+fn os_identity(os: &OsStr) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut identity = b"unix\0".to_vec();
+    identity.extend(os.as_bytes());
+    identity
+}
+
+#[cfg(windows)]
+fn os_identity(os: &OsStr) -> Vec<u8> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let mut identity = b"windows\0".to_vec();
+    for unit in os.encode_wide() {
+        identity.extend(unit.to_le_bytes());
+    }
+    identity
+}
+
+#[cfg(not(any(unix, windows)))]
+fn os_identity(os: &OsStr) -> Vec<u8> {
+    let mut identity = b"other\0".to_vec();
+    identity.extend(os.to_string_lossy().as_bytes());
+    identity
+}
+
+fn legacy_identity(directory: &Path) -> Vec<u8> {
+    directory.as_os_str().as_encoded_bytes().to_vec()
+}
+
+/// Reads the persisted occurrence of a cron row, if any. Used by tests and repairs.
+#[cfg(test)]
+fn saved_occurrence(store: &Store, name: &str) -> Result<Option<i64>> {
+    let mut query = store
+        .0
+        .prepare("SELECT next_at FROM schedules WHERE name = ?1")?;
+    let mut rows = query.query([name])?;
+    Ok(match rows.next()? {
+        Some(row) => row.get(0)?,
+        None => None,
+    })
 }
 
 #[cfg(test)]
@@ -118,14 +286,14 @@ mod tests {
         let mut scan = Scan {
             modules: BTreeMap::from([(
                 "job.rhai".to_owned(),
-                Module::parse("// schedule: now".into(), Language::Rhai, at(100))?,
+                Module::parse("// schedule: now".into(), Language::Rhai, at(100))?.into(),
             )]),
             ..Scan::default()
         };
         let mut store = Store::open(&db, tmp.path())?;
         store.reconcile(&scan)?;
         assert!(store.due(99, &scan)?.is_none());
-        store.claim(&store.due(100, &scan)?.unwrap(), None)?;
+        assert!(store.claim(&store.due(100, &scan)?.unwrap(), None)?);
         drop(store);
 
         let mut store = Store::open(&db, tmp.path())?;
@@ -137,12 +305,13 @@ mod tests {
                 "// schedule: now\n// edited".into(),
                 Language::Rhai,
                 at(200),
-            )?,
+            )?
+            .into(),
         );
         store.reconcile(&scan)?;
         let due = store.due(200, &scan)?.unwrap();
-        store.claim(&due, None)?;
-        assert!(store.claim(&due, None).is_err());
+        assert!(store.claim(&due, None)?);
+        assert!(!store.claim(&due, None)?);
         store.reconcile(&Scan::default())?;
         store.reconcile(&scan)?;
         assert!(store.due(201, &scan)?.is_some());
@@ -156,7 +325,7 @@ mod tests {
         let mut scan = Scan {
             modules: BTreeMap::from([(
                 "job.rhai".to_owned(),
-                Module::parse("// schedule: * * * * *".into(), Language::Rhai, at(1))?,
+                Module::parse("// schedule: * * * * *".into(), Language::Rhai, at(1))?.into(),
             )]),
             ..Scan::default()
         };
@@ -168,11 +337,11 @@ mod tests {
         let mut store = Store::open(&db, tmp.path())?;
         let module = Module::parse("// schedule: * * * * *".into(), Language::Rhai, at(350))?;
         let next = module.schedule.next_after(at(350))?;
-        scan.modules.insert("job.rhai".into(), module);
+        scan.modules.insert("job.rhai".into(), module.into());
         store.reconcile(&scan)?;
         let overdue = store.due(350, &scan)?.unwrap();
         assert_eq!(overdue.at, 60);
-        store.claim(&overdue, next)?;
+        assert!(store.claim(&overdue, next)?);
         assert!(store.due(359, &scan)?.is_none());
         assert_eq!(store.due(360, &scan)?.unwrap().at, 360);
         assert!(Store::open(&db, &tmp.path().join("elsewhere")).is_err());
@@ -187,18 +356,18 @@ mod tests {
         for name in ["completed.rhai", "pending.rhai"] {
             scan.modules.insert(
                 name.into(),
-                Module::parse("// schedule: now".into(), Language::Rhai, at(100))?,
+                Module::parse("// schedule: now".into(), Language::Rhai, at(100))?.into(),
             );
         }
         store.reconcile(&scan)?;
         let completed = store.due(100, &scan)?.unwrap();
         assert_eq!(completed.name, "completed.rhai");
-        store.claim(&completed, None)?;
+        assert!(store.claim(&completed, None)?);
 
         let healthy = Scan {
             modules: BTreeMap::from([(
                 "healthy.rhai".into(),
-                Module::parse("// schedule: now".into(), Language::Rhai, at(200))?,
+                Module::parse("// schedule: now".into(), Language::Rhai, at(200))?.into(),
             )]),
             unreadable: scan.modules.keys().cloned().collect(),
             ..Scan::default()
@@ -206,15 +375,78 @@ mod tests {
         store.reconcile(&healthy)?;
         let due = store.due(200, &healthy)?.unwrap();
         assert_eq!(due.name, "healthy.rhai");
-        store.claim(&due, None)?;
+        assert!(store.claim(&due, None)?);
         assert!(store.due(200, &healthy)?.is_none());
 
         store.reconcile(&scan)?;
         let pending = store.due(300, &scan)?.unwrap();
         assert_eq!(pending.name, "pending.rhai");
         assert_eq!(pending.at, 100);
-        store.claim(&pending, None)?;
+        assert!(store.claim(&pending, None)?);
         assert!(store.due(300, &scan)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn run_history_survives_a_reopen() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = tmp.path().join("test.sqlite3");
+        let scan = Scan {
+            modules: BTreeMap::from([(
+                "job.rhai".to_owned(),
+                Module::parse("// schedule: now".into(), Language::Rhai, at(100))?.into(),
+            )]),
+            ..Scan::default()
+        };
+        let mut store = Store::open(&db, tmp.path())?;
+        store.reconcile(&scan)?;
+        store.record_run(
+            "job.rhai",
+            &RunRecord {
+                started: 100,
+                status: "failed",
+                duration_ms: 42,
+                error: Some("boom"),
+            },
+        )?;
+        drop(store);
+
+        let history = read_history(&db)?;
+        let run = &history["job.rhai"];
+        assert_eq!(run.at, 100);
+        assert_eq!(run.status, "failed");
+        assert_eq!(run.duration_ms, Some(42));
+        assert_eq!(run.error.as_deref(), Some("boom"));
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_schema_is_migrated_and_identity_rewritten() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db_path = tmp.path().join("test.sqlite3");
+        let legacy = legacy_identity(tmp.path());
+        {
+            let db = Connection::open(&db_path)?;
+            db.execute_batch(
+                "CREATE TABLE config (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    directory BLOB NOT NULL
+                );
+                CREATE TABLE schedules (
+                    name TEXT PRIMARY KEY NOT NULL,
+                    digest TEXT NOT NULL,
+                    next_at INTEGER
+                );",
+            )?;
+            db.execute("INSERT INTO config VALUES (1, ?1)", params![legacy])?;
+        }
+        let store = Store::open(&db_path, tmp.path())?;
+        let version: i64 = store
+            .0
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        assert_eq!(version, SCHEMA_VERSION);
+        assert!(saved_occurrence(&store, "missing")?.is_none());
+        assert!(has_column(&store.0, "schedules", "last_status")?);
         Ok(())
     }
 }

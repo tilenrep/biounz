@@ -12,13 +12,33 @@ struct Daemon(Child);
 
 impl Daemon {
     fn start(root: &Path) -> Result<Self> {
+        Self::start_with(root, &[])
+    }
+
+    fn start_with(root: &Path, args: &[&str]) -> Result<Self> {
         Ok(Self(
             Command::new(env!("CARGO_BIN_EXE_moduled"))
                 .current_dir(root)
                 // No rustc, Cargo, or interpreter executable is available on PATH.
                 .env("PATH", "")
+                .args(args)
                 .spawn()?,
         ))
+    }
+
+    fn wait_for_file(&mut self, path: &Path) -> Result<()> {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if fs::read_to_string(path).is_ok_and(|text| !text.trim().is_empty()) {
+                return Ok(());
+            }
+            ensure!(
+                self.0.try_wait()?.is_none(),
+                "daemon exited while waiting for {path:?}"
+            );
+            ensure!(Instant::now() < deadline, "timed out waiting for {path:?}");
+            thread::sleep(Duration::from_millis(25));
+        }
     }
 
     fn wait_for(&mut self, marker: &Path, expected: &str) -> Result<()> {
@@ -40,7 +60,12 @@ impl Daemon {
     }
 
     #[cfg(unix)]
-    fn stop(mut self) -> Result<()> {
+    fn stop(self) -> Result<()> {
+        self.stop_with(true)
+    }
+
+    #[cfg(unix)]
+    fn stop_with(mut self, expect_success: bool) -> Result<()> {
         let status = Command::new("kill")
             .args(["-TERM", &self.0.id().to_string()])
             .status()?;
@@ -49,8 +74,8 @@ impl Daemon {
         loop {
             if let Some(status) = self.0.try_wait()? {
                 ensure!(
-                    status.success(),
-                    "daemon did not shut down cleanly: {status}"
+                    status.success() == expect_success,
+                    "daemon exited with {status} (expected success: {expect_success})"
                 );
                 return Ok(());
             }
@@ -63,7 +88,12 @@ impl Daemon {
     }
 
     #[cfg(windows)]
-    fn stop(mut self) -> Result<()> {
+    fn stop(self) -> Result<()> {
+        self.stop_with(true)
+    }
+
+    #[cfg(windows)]
+    fn stop_with(mut self, _expect_success: bool) -> Result<()> {
         // Windows has no per-process POSIX SIGTERM. Check persistence after a forced stop.
         self.0.kill()?;
         self.0.wait()?;
@@ -178,7 +208,8 @@ fn invalid_and_broken_lua_modules_do_not_block_other_jobs() -> Result<()> {
     let after = root.path().join("after");
     deploy_lua(&modules, "zz-after.lua", "after", "still running")?;
     daemon.wait_for(&after, "still running\n")?;
-    daemon.stop()?;
+    // A job failed during this run, so the daemon reports that on exit.
+    daemon.stop_with(false)?;
     assert!(!root.path().join("header-ran").exists());
     Ok(())
 }
@@ -297,5 +328,175 @@ fn restart_corrects_a_saved_cron_occurrence_that_no_longer_matches() -> Result<(
     )?;
     assert!(next > now);
     assert_eq!(DateTime::from_timestamp(next, 0).unwrap().day(), day);
+    Ok(())
+}
+
+#[test]
+fn corrupt_saved_schedules_are_repaired_instead_of_stopping_the_daemon() -> Result<()> {
+    use rusqlite::{Connection, params};
+
+    let root = tempfile::tempdir()?;
+    let modules = root.path().join("modules");
+    fs::create_dir(&modules)?;
+    // Leap-day schedules do not run while the test is running.
+    for name in ["job.rhai", "cron.rhai"] {
+        deploy_source(
+            &modules,
+            name,
+            "// schedule: 0 0 29 2 *\nappend_text(\"../unexpected\", \"ran\\n\");\n",
+        )?;
+    }
+    deploy(&modules, "ready.rhai", "ready", "started")?;
+    let mut daemon = Daemon::start(root.path())?;
+    daemon.wait_for(&root.path().join("ready"), "started\n")?;
+    daemon.stop()?;
+
+    let db = Connection::open(root.path().join(".moduled/schedule.sqlite3"))?;
+    // A row without a current module, a row whose digest no longer matches, and a
+    // row with a timestamp outside chrono's range must all be repaired in place.
+    db.execute(
+        "INSERT INTO schedules (name, digest, next_at) VALUES ('ghost.rhai', 'gone', 1)",
+        [],
+    )?;
+    db.execute(
+        "UPDATE schedules SET digest = 'stale', next_at = 1 WHERE name = 'job.rhai'",
+        [],
+    )?;
+    db.execute(
+        "UPDATE schedules SET next_at = ?1 WHERE name = 'cron.rhai'",
+        params![-99_999_999_999_999_999_i64],
+    )?;
+    drop(db);
+
+    deploy(&modules, "ready.rhai", "ready", "restarted")?;
+    let mut daemon = Daemon::start(root.path())?;
+    daemon.wait_for(&root.path().join("ready"), "started\nrestarted\n")?;
+    daemon.stop()?;
+
+    assert!(!root.path().join("unexpected").exists());
+    let db = Connection::open(root.path().join(".moduled/schedule.sqlite3"))?;
+    let ghost: i64 = db.query_row(
+        "SELECT COUNT(*) FROM schedules WHERE name = 'ghost.rhai'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(ghost, 0);
+    let digest: String = db.query_row(
+        "SELECT digest FROM schedules WHERE name = 'job.rhai'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_ne!(digest, "stale");
+    let next: i64 = db.query_row(
+        "SELECT next_at FROM schedules WHERE name = 'cron.rhai'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert!(chrono::DateTime::from_timestamp(next, 0).is_some());
+    Ok(())
+}
+
+#[test]
+fn invalid_utf8_script_keeps_its_saved_schedule() -> Result<()> {
+    use rusqlite::Connection;
+
+    let root = tempfile::tempdir()?;
+    let modules = root.path().join("modules");
+    fs::create_dir(&modules)?;
+    deploy(&modules, "job.rhai", "output", "first")?;
+    let mut daemon = Daemon::start(root.path())?;
+    daemon.wait_for(&root.path().join("output"), "first\n")?;
+
+    // Unreadable content must not be treated as a removed module.
+    let job = modules.join("job.rhai");
+    let original = fs::read(&job)?;
+    fs::write(&job, [0x2f, 0x2f, 0x20, 0xff, 0xfe])?;
+    thread::sleep(Duration::from_millis(500));
+    let db = Connection::open(root.path().join(".moduled/schedule.sqlite3"))?;
+    let saved: i64 = db.query_row(
+        "SELECT COUNT(*) FROM schedules WHERE name = 'job.rhai'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(saved, 1);
+    drop(db);
+    daemon.stop()?;
+
+    // Restoring the same content resumes from the saved state instead of rerunning.
+    fs::write(&job, original)?;
+    deploy(&modules, "ready.rhai", "ready", "restarted")?;
+    let mut daemon = Daemon::start(root.path())?;
+    daemon.wait_for(&root.path().join("ready"), "restarted\n")?;
+    daemon.stop()?;
+    assert_eq!(fs::read_to_string(root.path().join("output"))?, "first\n");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn shutdown_terminates_a_job_that_outlives_the_grace_period() -> Result<()> {
+    if !Path::new("/bin/sh").exists() {
+        return Ok(());
+    }
+    let root = tempfile::tempdir()?;
+    let modules = root.path().join("modules");
+    fs::create_dir(&modules)?;
+    fs::write(
+        modules.join("long.rhai"),
+        "// schedule: now\nrun_command(\"/bin/sh\", [\"-c\", \"echo $$ > ../child.pid; sleep 60\"]);\n",
+    )?;
+    let mut daemon = Daemon::start_with(root.path(), &["--shutdown-grace", "0"])?;
+    let pidfile = root.path().join("child.pid");
+    daemon.wait_for_file(&pidfile)?;
+    let pid = fs::read_to_string(&pidfile)?.trim().to_owned();
+    daemon.stop()?;
+
+    // The whole process group, including `sleep`, must be gone.
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let alive = Command::new("kill").args(["-0", &pid]).status()?.success();
+        if !alive {
+            return Ok(());
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "child process {pid} survived shutdown"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn check_mode_lists_schedules_and_reports_invalid_scripts() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let modules = root.path().join("modules");
+    fs::create_dir(&modules)?;
+    fs::write(
+        modules.join("good.rhai"),
+        "// schedule: 0 3 * * SUN\nprint(1);\n",
+    )?;
+    fs::write(modules.join("bad.rhai"), "print(1);\n")?;
+
+    let output = Command::new(env!("CARGO_BIN_EXE_moduled"))
+        .current_dir(root.path())
+        .env("PATH", "")
+        .arg("--check")
+        .output()?;
+    ensure!(
+        !output.status.success(),
+        "--check accepted an invalid script"
+    );
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(stdout.contains("good.rhai: next "), "{stdout}");
+    assert!(stdout.contains("bad.rhai: skipped:"), "{stdout}");
+
+    fs::remove_file(modules.join("bad.rhai"))?;
+    let output = Command::new(env!("CARGO_BIN_EXE_moduled"))
+        .current_dir(root.path())
+        .env("PATH", "")
+        .arg("--check")
+        .output()?;
+    ensure!(output.status.success(), "--check rejected valid scripts");
+    assert!(!output.stdout.is_empty());
     Ok(())
 }

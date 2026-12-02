@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
 use std::path::Path;
+use std::sync::Arc;
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
@@ -22,6 +24,10 @@ impl Language {
             "lua" => Some(Self::Lua),
             _ => None,
         }
+    }
+
+    pub fn is_script(path: &Path) -> bool {
+        Self::from_path(path).is_some()
     }
 
     fn comment_prefix(self) -> &'static str {
@@ -122,40 +128,44 @@ impl Schedule {
         let directive = header_directive(source, language)?
             .with_context(|| format!("missing `{prefix} schedule: ...` in the file header"))?;
 
-        match directive.as_str() {
-            "now" => Ok(Self::Now),
-            expression => {
-                let fields: Vec<_> = expression.split_whitespace().collect();
-                let [minute, hour, day, month, weekday] = fields.as_slice() else {
-                    anyhow::bail!(
-                        "expected `now` or five cron fields: minute hour day-of-month month day-of-week"
-                    );
-                };
-                // Croner discards empty list entries after stripping the weekday modifier.
-                let weekday_items = weekday.strip_prefix('+').unwrap_or(weekday);
-                ensure!(
-                    ![*minute, *hour, *day, *month, weekday_items]
-                        .iter()
-                        .any(|field| field.split(',').any(str::is_empty)),
-                    "invalid cron schedule: empty list entry"
-                );
-                // Cronie treats day fields starting with `*` as AND matches.
-                // Croner does this for a bare `*`, but needs `+` for stepped wildcards.
-                let weekday = if (day.starts_with('*') || weekday.starts_with('*'))
-                    && *day != "*"
-                    && *weekday != "*"
-                    && !weekday.starts_with('+')
-                {
-                    format!("+{weekday}")
-                } else {
-                    weekday.to_string()
-                };
-                let expression = format!("{minute} {hour} {day} {month} {weekday}");
-                Ok(Self::Cron(Box::new(
-                    expression.parse().context("invalid cron schedule")?,
-                )))
-            }
+        if directive.eq_ignore_ascii_case("now") {
+            return Ok(Self::Now);
         }
+        let fields: Vec<_> = directive.split_whitespace().collect();
+        let [minute, hour, day, month, weekday] = fields.as_slice() else {
+            anyhow::bail!(
+                "expected `now` or five cron fields: minute hour day-of-month month day-of-week"
+            );
+        };
+        // Croner accepts more grammar than Cronie's five fields; reject the extras so a
+        // script does not silently rely on syntax the documentation does not promise.
+        for field in [*minute, *hour, *day, *month, *weekday] {
+            ensure!(
+                valid_cron_field(field),
+                "invalid cron field {field:?}: expected Cronie five-field syntax \
+                 (no `?`, `L`, `W`, `#`, or `+`)"
+            );
+        }
+        // Croner discards empty list entries after stripping the weekday modifier.
+        ensure!(
+            ![*minute, *hour, *day, *month, *weekday]
+                .iter()
+                .any(|field| field.split(',').any(str::is_empty)),
+            "invalid cron schedule: empty list entry"
+        );
+        // Cronie treats day fields starting with `*` as AND matches.
+        // Croner does this for a bare `*`, but needs `+` for stepped wildcards.
+        let weekday =
+            if (day.starts_with('*') || weekday.starts_with('*')) && *day != "*" && *weekday != "*"
+            {
+                format!("+{weekday}")
+            } else {
+                weekday.to_string()
+            };
+        let expression = format!("{minute} {hour} {day} {month} {weekday}");
+        Ok(Self::Cron(Box::new(
+            expression.parse().context("invalid cron schedule")?,
+        )))
     }
 
     pub fn next_after(&self, now: DateTime<Utc>) -> Result<Option<i64>> {
@@ -179,6 +189,31 @@ impl Schedule {
     }
 }
 
+/// Accepts one comma-separated cron field: ranges of values or names, with an optional step.
+fn valid_cron_field(field: &str) -> bool {
+    !field.is_empty() && field.split(',').all(valid_cron_item)
+}
+
+fn valid_cron_item(item: &str) -> bool {
+    let (base, step) = match item.split_once('/') {
+        Some((base, step)) => (base, Some(step)),
+        None => (item, None),
+    };
+    if step.is_some_and(|step| step.is_empty() || !step.bytes().all(|b| b.is_ascii_digit())) {
+        return false;
+    }
+    match base.split_once('-') {
+        Some((start, end)) => valid_cron_value(start) && valid_cron_value(end),
+        None => valid_cron_value(base),
+    }
+}
+
+fn valid_cron_value(value: &str) -> bool {
+    value == "*"
+        || (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+        || (value.len() == 3 && value.bytes().all(|b| b.is_ascii_alphabetic()))
+}
+
 impl Module {
     pub fn parse(source: String, language: Language, now: DateTime<Utc>) -> Result<Self> {
         let schedule = Schedule::parse(&source, language)?;
@@ -193,14 +228,44 @@ impl Module {
     }
 }
 
-#[derive(Default)]
-pub struct Scan {
-    pub modules: BTreeMap<String, Module>,
-    pub errors: BTreeMap<String, String>,
-    pub unreadable: BTreeSet<String>,
+/// Metadata used to skip re-reading and re-hashing a script that did not change.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    modified: Option<SystemTime>,
+    len: u64,
 }
 
-pub fn scan(directory: &Path, now: DateTime<Utc>) -> Result<Scan> {
+impl Stamp {
+    fn new(metadata: &Metadata) -> Self {
+        Self {
+            // A stamp without a modification time cannot prove the file is unchanged.
+            modified: metadata.modified().ok(),
+            len: metadata.len(),
+        }
+    }
+
+    fn usable(self) -> bool {
+        self.modified.is_some()
+    }
+}
+
+#[derive(Default)]
+pub struct Scan {
+    pub modules: BTreeMap<String, Arc<Module>>,
+    /// Invalid schedule metadata and content that cannot be read as a module.
+    pub errors: BTreeMap<String, String>,
+    /// Scripts whose content cannot be read; their saved schedule is kept.
+    pub unreadable: BTreeSet<String>,
+    /// Directory-entry problems that are not tied to a single named script.
+    pub warnings: Vec<String>,
+    pub(crate) stamps: BTreeMap<String, Stamp>,
+}
+
+/// Scans the module directory, reusing unchanged modules from a previous scan.
+///
+/// Reading and hashing are skipped when the size and modification time match the
+/// previous scan, so a periodic rescan does not touch every script.
+pub fn scan(directory: &Path, now: DateTime<Utc>, previous: &Scan) -> Result<Scan> {
     let mut scan = Scan::default();
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
@@ -209,27 +274,63 @@ pub fn scan(directory: &Path, now: DateTime<Utc>) -> Result<Scan> {
     };
 
     for entry in entries {
-        let entry = entry.context("read module directory entry")?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                scan.warnings
+                    .push(format!("skip module directory entry: {error}"));
+                continue;
+            }
+        };
         let path = entry.path();
         let Some(language) = Language::from_path(&path) else {
             continue;
         };
-        if !entry.file_type()?.is_file() {
-            continue;
-        }
         let filename = entry.file_name();
         let Some(name) = filename.to_str() else {
-            scan.errors
-                .insert(format!("{filename:?}"), "filename is not UTF-8".into());
+            scan.errors.insert(
+                filename.to_string_lossy().into_owned(),
+                "filename is not UTF-8".into(),
+            );
             continue;
         };
         if name.starts_with('.') {
+            continue;
+        }
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) => {
+                scan.unreadable.insert(name.into());
+                scan.errors
+                    .insert(name.into(), format!("inspect module: {error}"));
+                continue;
+            }
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let stamp = match entry.metadata() {
+            Ok(metadata) => Stamp::new(&metadata),
+            Err(error) => {
+                scan.unreadable.insert(name.into());
+                scan.errors
+                    .insert(name.into(), format!("inspect module: {error}"));
+                continue;
+            }
+        };
+        if stamp.usable()
+            && previous.stamps.get(name) == Some(&stamp)
+            && let Some(module) = previous.modules.get(name)
+        {
+            scan.stamps.insert(name.into(), stamp);
+            scan.modules.insert(name.into(), Arc::clone(module));
             continue;
         }
         let source = match load_source(&path) {
             Ok(source) => source,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => {
+                // An I/O failure keeps the last known schedule.
                 scan.unreadable.insert(name.into());
                 scan.errors
                     .insert(name.into(), format!("read module: {error}"));
@@ -238,15 +339,36 @@ pub fn scan(directory: &Path, now: DateTime<Utc>) -> Result<Scan> {
         };
         match source.and_then(|result| Module::parse(result, language, now)) {
             Ok(module) => {
-                scan.modules.insert(name.into(), module);
+                scan.stamps.insert(name.into(), stamp);
+                scan.modules.insert(name.into(), Arc::new(module));
             }
             Err(error) => {
+                // Unreadable content keeps the schedule; invalid metadata does not.
+                if is_content_error(&error) {
+                    scan.unreadable.insert(name.into());
+                }
                 scan.errors.insert(name.into(), format!("{error:#}"));
             }
         }
     }
     Ok(scan)
 }
+
+/// Distinguishes content the daemon cannot read from metadata it refuses to schedule.
+fn is_content_error(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<ContentError>().is_some()
+}
+
+#[derive(Debug)]
+struct ContentError(&'static str);
+
+impl std::fmt::Display for ContentError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl std::error::Error for ContentError {}
 
 // Distinguish unreadable files from readable files with invalid content.
 fn load_source(path: &Path) -> io::Result<Result<String>> {
@@ -256,9 +378,10 @@ fn load_source(path: &Path) -> io::Result<Result<String>> {
             .read_to_end(&mut bytes)
     })?;
     if bytes.len() > MAX_SOURCE_BYTES {
-        return Ok(Err(anyhow::anyhow!("source exceeds 1 MiB")));
+        return Ok(Err(ContentError("source exceeds 1 MiB").into()));
     }
-    Ok(String::from_utf8(bytes).context("source is not UTF-8"))
+    Ok(String::from_utf8(bytes)
+        .map_err(|_| anyhow::Error::new(ContentError("source is not UTF-8"))))
 }
 
 #[cfg(test)]
@@ -285,13 +408,31 @@ mod tests {
             "// schedule: 0 0 */2 * +,MON",
             "// schedule: 0 0 * JAN, *",
             "// schedule: @daily",
+            "// schedule: 0 0 ? * *",
+            "// schedule: 0 0 L * *",
+            "// schedule: 0 0 15W * *",
+            "// schedule: 0 0 * * MON#2",
+            "// schedule: 0 0 * * +MON",
+            "// schedule: 0 0 * * MON/",
+            "// schedule: 0 0 * * MON-",
         ] {
             assert!(
                 Schedule::parse(text, Language::Rhai).is_err(),
                 "accepted {text}"
             );
         }
-        assert!(Schedule::parse("// schedule: 0,30 * * * *", Language::Rhai).is_ok());
+        for text in [
+            "// schedule: 0,30 * * * *",
+            "// schedule: 0 0 * * WED",
+            "// schedule: 0 0 * * MON-FRI",
+            "// schedule: 0 0 * jan mon",
+            "// schedule: NOW",
+        ] {
+            assert!(
+                Schedule::parse(text, Language::Rhai).is_ok(),
+                "rejected {text}"
+            );
+        }
         assert!(matches!(
             Schedule::parse("/// schedule: now\nfn main() {}", Language::Rhai).unwrap(),
             Schedule::Now
@@ -375,7 +516,7 @@ mod tests {
         fs::create_dir(dir.path().join("nested.rhai"))?;
         #[cfg(unix)]
         std::os::unix::fs::symlink("good.rhai", dir.path().join("link.rhai"))?;
-        let result = scan(dir.path(), Utc::now())?;
+        let result = scan(dir.path(), Utc::now(), &Scan::default())?;
         assert_eq!(
             result
                 .modules
@@ -387,6 +528,46 @@ mod tests {
         assert_eq!(
             result.errors.keys().map(String::as_str).collect::<Vec<_>>(),
             ["bad.lua", "bad.rhai"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_content_keeps_its_place_but_invalid_metadata_does_not() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let name = dir.path().join("job.rhai");
+        fs::write(&name, [0x2f, 0x2f, 0x20, 0xff, 0xfe])?;
+        let result = scan(dir.path(), Utc::now(), &Scan::default())?;
+        assert!(result.unreadable.contains("job.rhai"));
+        assert_eq!(
+            result.errors.get("job.rhai").map(String::as_str),
+            Some("source is not UTF-8")
+        );
+
+        fs::write(&name, "print(42);")?;
+        let result = scan(dir.path(), Utc::now(), &Scan::default())?;
+        assert!(!result.unreadable.contains("job.rhai"));
+        assert!(result.modules.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn unchanged_scripts_reuse_the_previous_scan() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("job.rhai"), "// schedule: now\nprint(1);")?;
+        let start = Utc.with_ymd_and_hms(2026, 1, 5, 0, 0, 0).unwrap();
+        let first = scan(dir.path(), start, &Scan::default())?;
+        let reused = scan(dir.path(), start + chrono::Duration::seconds(30), &first)?;
+        assert_eq!(
+            reused.modules["job.rhai"].first_at,
+            first.modules["job.rhai"].first_at
+        );
+
+        fs::write(dir.path().join("job.rhai"), "// schedule: now\nprint(2);")?;
+        let reread = scan(dir.path(), start + chrono::Duration::seconds(60), &reused)?;
+        assert_eq!(
+            reread.modules["job.rhai"].first_at,
+            (start + chrono::Duration::seconds(60)).timestamp()
         );
         Ok(())
     }

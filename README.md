@@ -2,7 +2,7 @@
 
 `moduled` watches a directory for plain-text [Rhai](https://rhai.rs/) and [Lua 5.4](https://www.lua.org/manual/5.4/) scripts and runs them on a schedule. Both interpreters and SQLite are embedded in the daemon. **A deployed host does not need Rust, Cargo, SQLite, or a separate interpreter.** There is no dependency on system crontab.
 
-Use a `moduled` executable built for your OS and CPU: Linux, macOS, or Windows. The same scripts work on each as long as they use portable operations or check the platform before calling OS-specific tools. It is not one universal binary; the executable still needs a compatible OS version and system ABI (such as glibc for a standard Linux GNU build). The optional [Native builds workflow](.github/workflows/build.yml) tests and packages builds on those three platforms when run manually.
+Use a `moduled` executable built for your OS and CPU: Linux, macOS, or Windows. The same scripts work on each as long as they use portable operations or check the platform before calling OS-specific tools. It is not one universal binary; the executable still needs a compatible OS version and system ABI (such as glibc for a standard Linux GNU build). The [checks workflow](.github/workflows/ci.yml) runs tests, formatting, clippy, and the minimum supported Rust version on every push and pull request. The optional [Native builds workflow](.github/workflows/build.yml) packages builds on those three platforms when run manually.
 
 ## Quick start
 
@@ -26,7 +26,7 @@ Copy-Item examples/hello.rhai modules/.hello.tmp
 Move-Item modules/.hello.tmp modules/hello.rhai
 ```
 
-The daemon prints a greeting with the host OS and architecture. Use `--modules PATH` and `--state PATH` to override `modules/` and `.moduled/`, which are relative to the daemon's working directory by default. Stop with Ctrl-C, or SIGTERM on Unix. The daemon stops dispatching new jobs and waits for the active one. It stays in the foreground; use a service supervisor appropriate to the host for unattended operation.
+The daemon prints a greeting with the host OS and architecture. Use `--modules PATH` and `--state PATH` to override `modules/` and `.moduled/`, which are relative to the daemon's working directory by default. Stop with Ctrl-C, or SIGTERM on Unix. The daemon stops dispatching new jobs and waits up to `--shutdown-grace` seconds (10 by default) for the active job. If the job is still running after that, the daemon terminates its process group (its process tree on Windows) and then kills it, so shutdown always finishes. A second Ctrl-C or SIGTERM exits immediately. It stays in the foreground; use a service supervisor appropriate to the host for unattended operation.
 
 ## Write a script
 
@@ -47,11 +47,11 @@ print("Running Lua on " .. host_os() .. "/" .. host_arch())
 ```
 
 - **`schedule: now`** — runs when first seen and again when the file contents change. Touching the file or restarting the daemon does not rerun an unchanged script. If the daemon observes removal or invalid schedule metadata, a subsequent valid file is treated as newly added.
-- **`schedule: <minute> <hour> <day-of-month> <month> <day-of-week>`** — five-field cron syntax in **UTC**. Standard expressions follow Cronie's day rule: if either day field starts with `*` (including steps such as `*/2`), both day fields must match. Otherwise, either day field can match. A new or edited cron module starts at the next match. Missed occurrences while the daemon is offline or busy are combined into one catch-up run.
+- **`schedule: <minute> <hour> <day-of-month> <month> <day-of-week>`** — five-field cron syntax in **UTC**. Fields accept numbers, `*`, lists (`1,15`), ranges (`MON-FRI`, `1-5`), and steps (`*/2`). Month and weekday names are case-insensitive. Extended syntax such as `?`, `L`, `W`, `#`, or a leading `+` is rejected rather than silently reinterpreted. Standard expressions follow Cronie's day rule: if either day field starts with `*` (including steps such as `*/2`), both day fields must match. Otherwise, either day field can match. A new or edited cron module starts at the next match. Missed occurrences while the daemon is offline or busy are combined into one catch-up run. The keyword `now` is case-insensitive too.
 
-The daemon ignores dot-prefixed files, symlinks, and subdirectories. Save changes to a temporary file and rename it into place to avoid partial reads. Removing a module cancels future runs, not a run already dispatched. The watcher also rescans periodically in case it misses events.
+The daemon ignores dot-prefixed files, symlinks, and subdirectories. Save changes to a temporary file and rename it into place to avoid partial reads. Removing a module cancels future runs, not a run already dispatched. The watcher also rescans periodically in case it misses events; only `.rhai` and `.lua` writes trigger a rescan, and unchanged scripts are skipped by size and modification time, so a log file written by a script does not cause a full re-read.
 
-If a script cannot be read, the daemon skips that script and keeps its last known schedule. Other scripts continue to run. Once the file is readable again, an unchanged script resumes from its saved state.
+If a script cannot be read — an I/O error, invalid UTF-8, or more than 1 MiB — the daemon skips that script and keeps its last known schedule, because it cannot prove the script was removed. Other scripts, and other directory entries that cannot be examined, do not stop the scan. Once the file is readable again, an unchanged script resumes from its saved state. Invalid schedule metadata is different: the module is not scheduled, so a later valid file is treated as newly added.
 
 ### Host functions
 
@@ -74,11 +74,19 @@ Scripts run in the daemon process on a worker thread, one at a time. The watcher
 
 The daemon locks the state directory to prevent competing instances from using the same DB. Each DB is tied to the absolute path of its watched directory. A dispatch is recorded in `schedule.sqlite3` **before** evaluation. Failed or interrupted jobs are not replayed automatically; a cron job waits for its next scheduled occurrence. A crash after recording the dispatch can therefore lose that run.
 
+The lock is per state directory, not per watched directory. Run one daemon per watched directory: a second daemon with a different state directory sees the same scripts and runs each of them again, so use separate module directories (or the same state directory, which the lock rejects) instead.
+
 ## OS update example
 
 [`examples/os-update.rhai`](examples/os-update.rhai) is not enabled by default. It checks the platform and skips non-Linux hosts. On Linux it reads `os-release` and checks the expected executable for exact Debian, Ubuntu, Fedora, Arch, and CachyOS IDs. It does not guess from `ID_LIKE` and rejects OSTree systems.
 
 The example only prints the proposed commands unless you set `apply_updates` to `true`. To preview it now, change the schedule to `now` in a staging copy and then place it in `modules/`. Actual upgrades require appropriate privileges and a maintenance window. The example does not elevate privileges, handle reboots, or replace distro-specific update tooling.
+
+## Status and validation
+
+Use `moduled --check` (optionally with `--modules PATH` and `--state PATH`) to validate the scripts and list each module's next run without starting the daemon. It does not take the state lock, so it can run beside a running daemon and will show the last run recorded in the database. It exits non-zero when any script has a problem.
+
+Run history is stored in `schedule.sqlite3` with the start time, status (`ok`, `failed`, or `interrupted`), duration, and the last error. The daemon logs every run with a UTC timestamp and duration. If a job fails during a daemon run, the daemon exits non-zero when it is stopped. On Unix, a second SIGTERM or SIGINT exits immediately with status 130.
 
 ## Checks
 
@@ -89,6 +97,9 @@ Listed owners with repository write access can click **Actions → Native builds
 Run the checks locally at any time:
 
 ```sh
-cargo test --locked --all-targets
+cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all-targets
 ```
+
+The checks workflow runs these on every push and pull request, plus a job that builds with the minimum supported Rust version (1.89).
