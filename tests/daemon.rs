@@ -78,11 +78,32 @@ impl Drop for Daemon {
     }
 }
 
-fn deploy(modules: &Path, name: &str, output: &str, line: &str) -> Result<()> {
-    let source = format!("// schedule: now\nappend_text(\"../{output}\", {line:?} + \"\\n\");\n");
-    let stage = modules.join(".staging.rhai");
+fn deploy_source(modules: &Path, name: &str, source: &str) -> Result<()> {
+    let stage = modules.join(".staging");
     fs::write(&stage, source)?;
     fs::rename(stage, modules.join(name))?;
+    Ok(())
+}
+
+fn deploy(modules: &Path, name: &str, output: &str, line: &str) -> Result<()> {
+    let source = format!("// schedule: now\nappend_text(\"../{output}\", {line:?} + \"\\n\");\n");
+    deploy_source(modules, name, &source)
+}
+
+fn deploy_lua(modules: &Path, name: &str, output: &str, line: &str) -> Result<()> {
+    let source = format!("-- schedule: now\nappend_text(\"../{output}\", {line:?} .. \"\\n\")\n");
+    deploy_source(modules, name, &source)
+}
+
+fn rewind_schedule(root: &Path, name: &str, at: i64) -> Result<()> {
+    use rusqlite::{Connection, params};
+
+    let db = Connection::open(root.join(".moduled/schedule.sqlite3"))?;
+    let changes = db.execute(
+        "UPDATE schedules SET next_at = ?1 WHERE name = ?2",
+        params![at, name],
+    )?;
+    ensure!(changes == 1, "no saved schedule for {name:?}");
     Ok(())
 }
 
@@ -100,6 +121,66 @@ fn lua_and_rhai_jobs_run_without_an_external_interpreter() -> Result<()> {
     daemon.wait_for(&root.path().join("lua-output"), "lua\n")?;
     daemon.wait_for(&root.path().join("rhai-output"), "rhai\n")?;
     daemon.stop()
+}
+
+#[test]
+fn lua_cron_module_runs_one_catch_up_for_missed_occurrences() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let modules = root.path().join("modules");
+    fs::create_dir(&modules)?;
+    deploy_source(
+        &modules,
+        "cron.lua",
+        "-- schedule: 0 0 29 2 *\nappend_text(\"../cron-output\", \"cron\\n\")\n",
+    )?;
+    let ready = root.path().join("ready");
+    deploy(&modules, "ready.rhai", "ready", "started")?;
+    let mut daemon = Daemon::start(root.path())?;
+    daemon.wait_for(&ready, "started\n")?;
+    daemon.stop()?;
+    assert!(!root.path().join("cron-output").exists());
+
+    // Leap day 2024 stands for occurrences missed while the daemon was offline.
+    rewind_schedule(root.path(), "cron.lua", 1_709_164_800)?;
+    let mut daemon = Daemon::start(root.path())?;
+    daemon.wait_for(&root.path().join("cron-output"), "cron\n")?;
+    daemon.stop()?;
+    assert_eq!(
+        fs::read_to_string(root.path().join("cron-output"))?,
+        "cron\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn invalid_and_broken_lua_modules_do_not_block_other_jobs() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let modules = root.path().join("modules");
+    fs::create_dir(&modules)?;
+    // Lua needs `--` comments, so this module has no schedule directive.
+    deploy_source(
+        &modules,
+        "header.lua",
+        "// schedule: now\nappend_text(\"../header-ran\", \"ran\\n\")\n",
+    )?;
+    // The header parses, but the chunk does not compile.
+    deploy_source(
+        &modules,
+        "broken.lua",
+        "-- schedule: now\nprint(\"unterminated\n",
+    )?;
+    let ready = root.path().join("ready");
+    deploy_lua(&modules, "ready.lua", "ready", "started")?;
+    let mut daemon = Daemon::start(root.path())?;
+    daemon.wait_for(&ready, "started\n")?;
+
+    // A Lua job after the broken one still runs.
+    let after = root.path().join("after");
+    deploy_lua(&modules, "zz-after.lua", "after", "still running")?;
+    daemon.wait_for(&after, "still running\n")?;
+    daemon.stop()?;
+    assert!(!root.path().join("header-ran").exists());
+    Ok(())
 }
 
 #[test]
@@ -139,21 +220,34 @@ fn unreadable_module_does_not_block_other_jobs() -> Result<()> {
     let modules = root.path().join("modules");
     fs::create_dir(&modules)?;
     deploy(&modules, "blocked.rhai", "blocked", "ran")?;
+    deploy_lua(&modules, "blocked.lua", "blocked-lua", "ran")?;
+    deploy_lua(&modules, "ready.lua", "ready-lua", "ran")?;
     deploy(&modules, "ready.rhai", "ready", "ran")?;
     let blocked = modules.join("blocked.rhai");
-    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000))?;
+    let blocked_lua = modules.join("blocked.lua");
+    for path in [&blocked, &blocked_lua] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o000))?;
+    }
     match fs::File::open(&blocked) {
         Ok(_) => return Ok(()), // A privileged test runner can bypass the mode bits.
         Err(error) if error.kind() == ErrorKind::PermissionDenied => {}
         Err(error) => return Err(error.into()),
     }
+    if fs::File::open(&blocked_lua).is_ok() {
+        return Ok(());
+    }
 
     let mut daemon = Daemon::start(root.path())?;
     daemon.wait_for(&root.path().join("ready"), "ran\n")?;
+    daemon.wait_for(&root.path().join("ready-lua"), "ran\n")?;
     assert!(!root.path().join("blocked").exists());
+    assert!(!root.path().join("blocked-lua").exists());
 
-    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o600))?;
+    for path in [&blocked, &blocked_lua] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
     daemon.wait_for(&root.path().join("blocked"), "ran\n")?;
+    daemon.wait_for(&root.path().join("blocked-lua"), "ran\n")?;
     daemon.stop()
 }
 

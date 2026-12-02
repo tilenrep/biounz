@@ -30,7 +30,7 @@ The daemon prints a greeting with the host OS and architecture. Use `--modules P
 
 ## Write a script
 
-A module is a UTF-8 `.rhai` or `.lua` file, up to 1 MiB, with one schedule directive in the opening line comments (`//` for Rhai, `--` for Lua). There is no `main` function or build step: top-level statements run directly. Modules are standalone and cannot import other scripts. Old `.rs` modules are ignored.
+A module is a UTF-8 `.rhai` or `.lua` file, up to 1 MiB, with one schedule directive in the opening comments (`//` or `///` for Rhai, `--` or `---` for Lua). Lua long comments such as `--[[ ... ]]` may come before the directive, but their contents are never searched. There is no `main` function or build step: top-level statements run directly. Modules are standalone and cannot import other scripts. Old `.rs` modules are ignored.
 
 ```rhai
 // schedule: 30 3 * * SUN
@@ -60,7 +60,7 @@ If a script cannot be read, the daemon skips that script and keeps its last know
 | `print(value)` | Print to the daemon's stdout. |
 | `host_os()`, `host_arch()` | Return Rust platform identifiers, e.g. `linux`, `macos`, `windows`, `x86_64`, `aarch64`. |
 | `path_exists(path)` | Return whether a path exists; surface I/O errors as script errors. |
-| `read_text(path)` | Read a UTF-8 file. |
+| `read_text(path)` | Read a UTF-8 file of at most 8 MiB. |
 | `append_text(path, text)` | Append UTF-8 text, creating the file if needed. |
 | `run_command(program, args)` | Run a host executable with a list of strings and wait for its numeric exit code. Use `["arg"]` in Rhai or `{"arg"}` in Lua. Use an absolute executable path or a bare name on `PATH`. The daemon does not insert a shell. |
 
@@ -68,7 +68,7 @@ Relative file paths and the working directory of child commands use the watched 
 
 ## Execution and trust
 
-Scripts run in the daemon process on a worker thread, one at a time. The watcher stays active. Each interpreter has an execution limit to stop infinite script loops, but it does not impose a wall-clock timeout on native calls or child processes. Lua exposes the base, string, table, math, and UTF-8 libraries, except for `load`, `loadfile`, `dofile`, `pcall`, and `xpcall`; protected calls are disabled so scripts cannot catch and ignore the instruction limit.
+Scripts run in the daemon process on a worker thread, one at a time. The watcher stays active. Each interpreter stops runaway scripts: Rhai after 1,000,000 operations and Lua after 1,000,000 VM instructions. The Lua state is also limited to 32 MiB of allocations. These limits bound memory use and script steps, not elapsed time: allocation failures stop a script that asks for too much memory, but a CPU-bound C library call (such as a slow Lua pattern match or `table.concat`) is not interrupted, and a child process runs to completion. Lua exposes the base, string, table, math, and UTF-8 libraries, except for `load`, `loadfile`, `dofile`, `pcall`, and `xpcall`; protected calls are disabled so scripts cannot catch and ignore the instruction limit.
 
 **Scripts are trusted code, not sandboxed plugins.** The file and command functions operate with the daemon account's permissions. Keep both the module directory and the state directory under your control, and run as a dedicated unprivileged account by default. On Unix the state directory must have no group or other permissions (`chmod 700`); on Windows choose a private directory with appropriate ACLs.
 
