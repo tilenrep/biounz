@@ -1,8 +1,8 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -15,14 +15,18 @@ use crate::module::Language;
 
 type ScriptResult<T> = Result<T, Box<EvalAltResult>>;
 const MAX_OPERATIONS: u64 = 1_000_000;
+// Bounds allocations made by the script and by C-implemented library calls.
+const LUA_MEMORY_LIMIT: usize = 32 * 1024 * 1024;
+// Bounds host file reads so `read_text("/dev/zero")` cannot exhaust memory.
+const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
+// Globals that could load more code or hide a VM error from the instruction hook.
+const REMOVED_LUA_GLOBALS: [&str; 5] = ["load", "loadfile", "dofile", "pcall", "xpcall"];
 
 pub fn run(directory: &Path, name: &str, source: &str) -> Result<()> {
     let source = source.trim_start_matches('\u{feff}');
     match Language::from_path(Path::new(name)).context("unsupported script extension")? {
         Language::Rhai => run_rhai(directory, name, source),
-        Language::Lua => {
-            run_lua(directory, name, source).map_err(|err| anyhow::anyhow!("script error: {err}"))
-        }
+        Language::Lua => run_lua(directory, name, source),
     }
 }
 
@@ -51,8 +55,7 @@ fn engine(directory: &Path, max_operations: u64) -> Engine {
     });
     let root = directory.to_path_buf();
     engine.register_fn("read_text", move |path: &str| -> ScriptResult<String> {
-        fs::read_to_string(root.join(path))
-            .map_err(|err| script_error(format!("read {path:?}: {err}")))
+        read_text(&root.join(path)).map_err(|err| script_error(format!("read {path:?}: {err}")))
     });
     let root = directory.to_path_buf();
     engine.register_fn(
@@ -81,13 +84,27 @@ fn engine(directory: &Path, max_operations: u64) -> Engine {
     engine
 }
 
-fn run_lua(directory: &Path, name: &str, source: &str) -> mlua::Result<()> {
+fn run_lua(directory: &Path, name: &str, source: &str) -> Result<()> {
+    let lua = build_lua(directory).map_err(lua_error)?;
+    let function = lua
+        .load(source)
+        .set_name(name)
+        .set_mode(ChunkMode::Text)
+        .into_function()
+        .map_err(|err| anyhow::anyhow!("script syntax: {err}"))?;
+    function
+        .call(())
+        .map_err(|err| anyhow::anyhow!("script error: {err}"))
+}
+
+fn build_lua(directory: &Path) -> mlua::Result<Lua> {
     let libraries = StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8;
     let lua = Lua::new_with(libraries, LuaOptions::default())?;
+    lua.set_memory_limit(LUA_MEMORY_LIMIT)?;
     let globals = lua.globals();
     // Scripts use only the module source. A Lua protected call could catch the hook error.
-    for name in ["load", "loadfile", "dofile", "pcall", "xpcall"] {
-        globals.set(name, Value::Nil)?;
+    for removed in REMOVED_LUA_GLOBALS {
+        globals.set(removed, Value::Nil)?;
     }
     const HOOK_INTERVAL: u32 = 1_000;
     let remaining = Cell::new(MAX_OPERATIONS / u64::from(HOOK_INTERVAL));
@@ -127,7 +144,7 @@ fn run_lua(directory: &Path, name: &str, source: &str) -> mlua::Result<()> {
         "read_text",
         lua.create_function(move |_, path: Value| {
             let path = lua_file_path(path)?;
-            fs::read_to_string(root.join(&path))
+            read_text(&root.join(&path))
                 .map_err(|err| mlua::Error::runtime(format!("read {path:?}: {err}")))
         })?,
     )?;
@@ -150,10 +167,11 @@ fn run_lua(directory: &Path, name: &str, source: &str) -> mlua::Result<()> {
         })?,
     )?;
 
-    lua.load(source)
-        .set_name(name)
-        .set_mode(ChunkMode::Text)
-        .exec()
+    Ok(lua)
+}
+
+fn lua_error(err: mlua::Error) -> anyhow::Error {
+    anyhow::anyhow!("script error: {err}")
 }
 
 fn lua_file_path(path: Value) -> mlua::Result<String> {
@@ -184,6 +202,20 @@ fn append_text(path: &Path, text: &[u8]) -> std::io::Result<()> {
         .append(true)
         .open(path)?
         .write_all(text)
+}
+
+fn read_text(path: &Path) -> io::Result<String> {
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(MAX_READ_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_READ_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds {MAX_READ_BYTES} bytes"),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
 fn command<'a>(
@@ -220,6 +252,8 @@ fn script_error(message: String) -> Box<EvalAltResult> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]
@@ -303,10 +337,54 @@ mod tests {
         let error = run(
             root.path(),
             "loop.lua",
-            "assert(pcall == nil and xpcall == nil and coroutine == nil)\nwhile true do end",
+            "assert(load == nil and loadfile == nil and dofile == nil\n\
+             and pcall == nil and xpcall == nil and coroutine == nil)\nwhile true do end",
         )
         .unwrap_err();
         assert!(error.to_string().contains("Lua instruction limit exceeded"));
+        Ok(())
+    }
+
+    #[test]
+    fn lua_memory_limit_bounds_library_allocations() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        for source in [
+            "local text = string.rep('x', 64 * 1024 * 1024)",
+            "local parts = {} local i = 0 while true do i = i + 1 parts[i] = string.rep('y', 1024 * 1024) end",
+        ] {
+            let error = run(root.path(), "memory.lua", source).unwrap_err();
+            assert!(error.to_string().contains("memory"), "{source}: {error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn read_text_rejects_files_over_the_byte_cap() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::File::create(root.path().join("large"))?.set_len(MAX_READ_BYTES + 1)?;
+        for (name, source) in [
+            ("large.lua", "read_text('large')"),
+            ("large.rhai", "read_text(\"large\");"),
+        ] {
+            let error = run(root.path(), name, source).unwrap_err();
+            assert!(
+                error.to_string().contains("file exceeds"),
+                "{name}: {error}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn syntax_errors_are_labelled_for_both_languages() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        for (name, source) in [("bad.lua", "print("), ("bad.rhai", "let = ;")] {
+            let error = run(root.path(), name, source).unwrap_err();
+            assert!(
+                error.to_string().starts_with("script syntax:"),
+                "{name}: {error}"
+            );
+        }
         Ok(())
     }
 

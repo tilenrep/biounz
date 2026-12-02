@@ -30,6 +30,78 @@ impl Language {
             Self::Lua => "--",
         }
     }
+
+    fn comment_char(self) -> char {
+        match self {
+            Self::Rhai => '/',
+            Self::Lua => '-',
+        }
+    }
+}
+
+/// Reads the `schedule:` directive from the opening comments of the file header.
+///
+/// Both languages accept repeated comment marks (`///`, `---`). Lua long comments
+/// such as `--[[ banner ]]` are skipped, and their contents never count as directives.
+fn header_directive(source: &str, language: Language) -> Result<Option<String>> {
+    let prefix = language.comment_prefix();
+    let prefix_char = language.comment_char();
+    let lua = matches!(language, Language::Lua);
+    let mut directive = None;
+    let mut banner = None;
+    let lines = source
+        .trim_start_matches('\u{feff}')
+        .split(|c| c == '\n' || (lua && c == '\r'));
+    for line in lines {
+        let mut text = line.trim();
+        while !text.is_empty() {
+            // Skip the rest of a banner that spans several lines.
+            if let Some(level) = banner {
+                let Some(rest) = long_comment_end(text, level) else {
+                    break;
+                };
+                banner = None;
+                text = rest.trim();
+                continue;
+            }
+            let Some(comment) = text.strip_prefix(prefix) else {
+                return Ok(directive);
+            };
+            let opener = if lua {
+                long_comment_open(comment)
+            } else {
+                None
+            };
+            if let Some((level, rest)) = opener {
+                banner = Some(level);
+                text = rest.trim();
+                continue;
+            }
+            let comment = comment.trim_start_matches(prefix_char).trim_start();
+            if let Some(value) = comment.strip_prefix("schedule:") {
+                ensure!(directive.is_none(), "multiple schedule directives");
+                directive = Some(value.trim().to_owned());
+            }
+            break;
+        }
+    }
+    Ok(directive)
+}
+
+/// Splits a Lua long-bracket opening (`[[`, `[=[`, ...) into its level and the remainder.
+fn long_comment_open(text: &str) -> Option<(usize, &str)> {
+    let rest = text.strip_prefix('[')?;
+    let level = rest.len() - rest.trim_start_matches('=').len();
+    rest[level..].strip_prefix('[').map(|after| (level, after))
+}
+
+/// Finds the closing brackets of a Lua long comment, returning the text after them.
+fn long_comment_end(text: &str, level: usize) -> Option<&str> {
+    let equals = "=".repeat(level);
+    (0..text.len()).find_map(|index| {
+        let rest = text.get(index..)?.strip_prefix(']')?;
+        rest.strip_prefix(&equals)?.strip_prefix(']')
+    })
 }
 
 pub struct Module {
@@ -47,34 +119,10 @@ pub enum Schedule {
 impl Schedule {
     fn parse(source: &str, language: Language) -> Result<Self> {
         let prefix = language.comment_prefix();
-        let mut directive = None;
-        let lines = source
-            .trim_start_matches('\u{feff}')
-            .split(|c| c == '\n' || (matches!(language, Language::Lua) && c == '\r'));
-        for line in lines.map(str::trim) {
-            if line.is_empty() {
-                continue;
-            }
-            let Some(comment) = line.strip_prefix(prefix) else {
-                break;
-            };
-            // A Lua long comment ends the opening block of line comments.
-            if matches!(language, Language::Lua)
-                && comment
-                    .strip_prefix('[')
-                    .is_some_and(|tail| tail.trim_start_matches('=').starts_with('['))
-            {
-                break;
-            }
-            if let Some(value) = comment.trim_start().strip_prefix("schedule:") {
-                ensure!(directive.is_none(), "multiple schedule directives");
-                directive = Some(value.trim());
-            }
-        }
+        let directive = header_directive(source, language)?
+            .with_context(|| format!("missing `{prefix} schedule: ...` in the file header"))?;
 
-        match directive
-            .with_context(|| format!("missing `{prefix} schedule: ...` in the file header"))?
-        {
+        match directive.as_str() {
             "now" => Ok(Self::Now),
             expression => {
                 let fields: Vec<_> = expression.split_whitespace().collect();
@@ -244,27 +292,39 @@ mod tests {
             );
         }
         assert!(Schedule::parse("// schedule: 0,30 * * * *", Language::Rhai).is_ok());
+        assert!(matches!(
+            Schedule::parse("/// schedule: now\nfn main() {}", Language::Rhai).unwrap(),
+            Schedule::Now
+        ));
     }
 
     #[test]
-    fn lua_schedules_use_opening_line_comments() {
-        assert!(matches!(
-            Schedule::parse(
-                "\u{feff}-- description\r\n-- schedule: now\r\nprint(42)\r\n",
-                Language::Lua
-            )
-            .unwrap(),
-            Schedule::Now
-        ));
+    fn lua_schedules_use_opening_comments() {
+        for text in [
+            "\u{feff}-- description\r\n-- schedule: now\r\nprint(42)\r\n",
+            "--- description\n--- schedule: now\nprint(42)\n",
+            "--[[ banner ]]\n-- schedule: now\nprint(42)\n",
+            "--[[\nOperating notes.\n]]\n-- schedule: now\nprint(42)\n",
+            "--[==[\n-- schedule: * * * * *\n]==]\n-- schedule: now\n",
+            "--[[ banner ]] -- schedule: now\n",
+        ] {
+            assert!(
+                matches!(Schedule::parse(text, Language::Lua).unwrap(), Schedule::Now),
+                "rejected {text:?}"
+            );
+        }
         for text in [
             "// schedule: now",
             "print(42)\n-- schedule: now",
             "--[=[\n-- schedule: now\n]=]",
+            "--[[\n-- schedule: now\n]]",
+            "--[[ banner\n-- schedule: now",
             "-- schedule: now\n-- schedule: now",
+            "-- schedule: now\n--[[\n]]\n-- schedule: now",
         ] {
             assert!(
                 Schedule::parse(text, Language::Lua).is_err(),
-                "accepted {text}"
+                "accepted {text:?}"
             );
         }
     }
