@@ -736,6 +736,7 @@ dependencies = [
  "croner",
  "ctrlc",
  "mlua",
+ "nix",
  "notify",
  "rhai",
  "rusqlite",

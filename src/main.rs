@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 mod module;
 mod runner;
 mod store;
@@ -8,21 +10,23 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use clap::Parser;
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 
-use crate::module::Scan;
-use crate::store::Store;
+use crate::module::{Language, Module, Scan};
+use crate::runner::JobControl;
+use crate::store::{Due, LastRun, RunRecord, Store};
 
 const RESCAN_INTERVAL: Duration = Duration::from_secs(5);
 const TICK: Duration = Duration::from_millis(250);
+const KILL_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -34,19 +38,37 @@ struct Args {
     /// Store the SQLite database and lock here (private directory).
     #[arg(long, default_value = ".moduled")]
     state: PathBuf,
+
+    /// Seconds to wait for the active job on shutdown before terminating it.
+    #[arg(long, default_value_t = 10)]
+    shutdown_grace: u64,
+
+    /// Validate and list the scripts with their schedules, then exit.
+    #[arg(long)]
+    check: bool,
 }
 
 fn main() -> ExitCode {
-    match serve(Args::parse()) {
-        Ok(()) => ExitCode::SUCCESS,
+    match run(Args::parse()) {
+        Ok(code) => code,
         Err(error) => {
-            eprintln!("moduled: {error:#}");
+            log(format!("{error:#}"));
             ExitCode::FAILURE
         }
     }
 }
 
-fn serve(args: Args) -> Result<()> {
+fn log(message: impl std::fmt::Display) {
+    eprintln!(
+        "{} moduled: {message}",
+        Utc::now().format("%Y-%m-%dT%H:%M:%SZ")
+    );
+}
+
+fn run(args: Args) -> Result<ExitCode> {
+    if args.check {
+        return check(&args);
+    }
     fs::create_dir_all(&args.modules)
         .with_context(|| format!("create modules directory {}", args.modules.display()))?;
     let directory = args
@@ -59,35 +81,481 @@ fn serve(args: Args) -> Result<()> {
         "the modules and state directories must differ"
     );
     let _lock = lock_state(&state)?;
-    let mut store = Store::open(&state.join("schedule.sqlite3"), &directory)
+    let store = Store::open(&state.join("schedule.sqlite3"), &directory)
         .context("open schedule database")?;
-
-    let stopping = Arc::new(AtomicBool::new(false));
-    let signal = Arc::clone(&stopping);
-    ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))
-        .context("install shutdown signal handler")?;
-
-    let (events, wake) = mpsc::sync_channel(1);
-    let _watcher = match watch(&directory, events.clone()) {
-        Ok(watcher) => Some(watcher),
-        Err(error) => {
-            eprintln!("moduled: filesystem watch unavailable, using periodic scans: {error:#}");
-            None
-        }
-    };
-    eprintln!(
-        "moduled: watching {} (UTC); state in {}",
+    let signals = Signals::install()?;
+    log(format!(
+        "watching {} (UTC); state in {}",
         directory.display(),
         state.display()
+    ));
+    let mut daemon = Daemon::new(
+        directory,
+        store,
+        signals,
+        Duration::from_secs(args.shutdown_grace),
     );
+    Ok(daemon.run())
+}
 
-    let mut worker = None;
-    let result = schedule(&directory, &mut store, &wake, &stopping, &mut worker);
-    if let Some(job) = worker {
-        eprintln!("moduled: waiting for active job before shutdown");
-        join(job);
+/// Validates the scripts without taking the state lock, so it can run beside the daemon.
+fn check(args: &Args) -> Result<ExitCode> {
+    let directory = args
+        .modules
+        .canonicalize()
+        .context("resolve modules directory")?;
+    let now = Utc::now();
+    let scan = module::scan(&directory, now, &Scan::default())?;
+    let history = store::read_history(&args.state.join("schedule.sqlite3"))
+        .inspect_err(|error| log(format!("run history unavailable: {error:#}")))
+        .unwrap_or_default();
+
+    for warning in &scan.warnings {
+        println!("warning: {warning}");
     }
-    result
+    for (name, module) in &scan.modules {
+        let next = match module.schedule.next_after(now) {
+            Ok(Some(at)) => timestamp(at),
+            Ok(None) => "next content change".to_owned(),
+            Err(error) => format!("unavailable: {error:#}"),
+        };
+        let last = history
+            .get(name)
+            .map(|run| format!(", last {}", describe_run(run)))
+            .unwrap_or_default();
+        println!("{name}: next {next}{last}");
+    }
+    for (name, error) in &scan.errors {
+        println!("{name}: skipped: {error}");
+    }
+    println!(
+        "{} modules, {} with problems",
+        scan.modules.len(),
+        scan.errors.len()
+    );
+    Ok(if scan.errors.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+fn describe_run(run: &LastRun) -> String {
+    let duration = run
+        .duration_ms
+        .map(|millis| format!(" in {millis} ms"))
+        .unwrap_or_default();
+    let error = run
+        .error
+        .as_deref()
+        .map(|error| format!(" ({error})"))
+        .unwrap_or_default();
+    format!("{} {}{duration}{error}", timestamp(run.at), run.status)
+}
+
+fn timestamp(at: i64) -> String {
+    DateTime::from_timestamp(at, 0)
+        .map(|time| time.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .unwrap_or_else(|| format!("{at} (out of range)"))
+}
+
+struct Signals {
+    stopping: AtomicBool,
+    count: AtomicUsize,
+}
+
+impl Signals {
+    fn install() -> Result<Arc<Self>> {
+        let signals = Arc::new(Self {
+            stopping: AtomicBool::new(false),
+            count: AtomicUsize::new(0),
+        });
+        let handler = Arc::clone(&signals);
+        ctrlc::set_handler(move || {
+            if handler.count.fetch_add(1, Ordering::SeqCst) >= 1 {
+                log("second shutdown signal; exiting now");
+                std::process::exit(130);
+            }
+            handler.stopping.store(true, Ordering::SeqCst);
+            log("shutdown requested; finishing the active job");
+        })
+        .context("install shutdown signal handler")?;
+        Ok(signals)
+    }
+
+    fn stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
+    }
+}
+
+struct JobOutcome {
+    name: String,
+    started: i64,
+    duration: Duration,
+    interrupted: bool,
+    result: std::result::Result<(), String>,
+}
+
+struct ActiveJob {
+    name: String,
+    started: i64,
+    handle: JoinHandle<()>,
+    control: Arc<JobControl>,
+}
+
+struct Daemon {
+    directory: PathBuf,
+    store: Store,
+    signals: Arc<Signals>,
+    grace: Duration,
+    current: Scan,
+    warnings: Vec<String>,
+    last_scan_error: Option<String>,
+    active: Option<ActiveJob>,
+    outcomes: Receiver<JobOutcome>,
+    outcome_sender: Sender<JobOutcome>,
+    failures: usize,
+}
+
+impl Daemon {
+    fn new(directory: PathBuf, store: Store, signals: Arc<Signals>, grace: Duration) -> Self {
+        let (outcome_sender, outcomes) = mpsc::channel();
+        Self {
+            directory,
+            store,
+            signals,
+            grace,
+            current: Scan::default(),
+            warnings: Vec::new(),
+            last_scan_error: None,
+            active: None,
+            outcomes,
+            outcome_sender,
+            failures: 0,
+        }
+    }
+
+    fn run(&mut self) -> ExitCode {
+        let (events, wake) = mpsc::sync_channel(1);
+        let _watcher = match watch(&self.directory, events) {
+            Ok(watcher) => Some(watcher),
+            Err(error) => {
+                log(format!(
+                    "filesystem watch unavailable, using periodic scans: {error:#}"
+                ));
+                None
+            }
+        };
+        let mut scan_again = true;
+        let mut next_scan = Instant::now();
+        while !self.signals.stopping() {
+            if scan_again || Instant::now() >= next_scan {
+                self.rescan(Utc::now());
+                next_scan = Instant::now() + RESCAN_INTERVAL;
+            }
+            self.collect_outcome();
+            if self.active.is_none() && self.last_scan_error.is_none() && !self.signals.stopping() {
+                self.dispatch();
+            }
+            scan_again = wake.recv_timeout(TICK).is_ok();
+        }
+        self.shutdown()
+    }
+
+    fn rescan(&mut self, now: DateTime<Utc>) {
+        let scan = match module::scan(&self.directory, now, &self.current) {
+            Ok(scan) => scan,
+            Err(error) => {
+                self.note_scan_error(format!("{error:#}"));
+                return;
+            }
+        };
+        for (name, error) in &scan.errors {
+            if self.current.errors.get(name) != Some(error) {
+                log(format!("ignoring {name}: {error}"));
+            }
+        }
+        if self.warnings != scan.warnings {
+            for warning in &scan.warnings {
+                log(warning);
+            }
+            self.warnings.clone_from(&scan.warnings);
+        }
+        if let Err(error) = self.store.reconcile(&scan) {
+            self.note_scan_error(format!("save schedules: {error:#}"));
+            return;
+        }
+        self.current = scan;
+        self.last_scan_error = None;
+    }
+
+    fn note_scan_error(&mut self, message: String) {
+        if self.last_scan_error.as_deref() != Some(message.as_str()) {
+            log(format!("scan failed; pausing dispatch: {message}"));
+        }
+        self.last_scan_error = Some(message);
+    }
+
+    fn dispatch(&mut self) {
+        let now = Utc::now();
+        let due = match self.store.due(now.timestamp(), &self.current) {
+            Ok(Some(due)) => due,
+            Ok(None) => return,
+            Err(error) => {
+                self.note_scan_error(format!("read schedules: {error:#}"));
+                return;
+            }
+        };
+        let Some(job) = self.current.modules.get(&due.name).cloned() else {
+            self.repair(&due.name, "no current module");
+            return;
+        };
+        if job.digest != due.digest {
+            self.repair(&due.name, "the module changed before dispatch");
+            return;
+        }
+        let saved = match DateTime::from_timestamp(due.at, 0) {
+            Some(saved) => saved,
+            None => {
+                self.reschedule(&due, &job, now, "the saved occurrence is out of range");
+                return;
+            }
+        };
+        match job.schedule.matches_timestamp(due.at) {
+            Ok(true) => {}
+            Ok(false) => {
+                // A saved occurrence may have been calculated by an older cron parser.
+                match job.schedule.next_after(saved) {
+                    Ok(next) => {
+                        self.claim(&due, next);
+                    }
+                    Err(error) => self.repair(
+                        &due.name,
+                        &format!("the saved occurrence is unusable: {error:#}"),
+                    ),
+                }
+                return;
+            }
+            Err(error) => {
+                self.reschedule(
+                    &due,
+                    &job,
+                    now,
+                    &format!("the saved occurrence is invalid: {error:#}"),
+                );
+                return;
+            }
+        }
+        let next = match job.schedule.next_after(now) {
+            Ok(next) => next,
+            Err(error) => {
+                self.repair(
+                    &due.name,
+                    &format!("the schedule has no next occurrence: {error:#}"),
+                );
+                return;
+            }
+        };
+        if !self.claim(&due, next) {
+            return;
+        }
+        self.spawn(&due.name, &job);
+    }
+
+    /// Deletes a damaged row; the next scan adds the module back with a fresh occurrence.
+    fn repair(&mut self, name: &str, reason: &str) {
+        log(format!("repairing the saved schedule for {name}: {reason}"));
+        if let Err(error) = self.store.delete(name) {
+            log(format!(
+                "could not repair the saved schedule for {name}: {error:#}"
+            ));
+        }
+    }
+
+    fn reschedule(&mut self, due: &Due, job: &Module, now: DateTime<Utc>, reason: &str) {
+        log(format!(
+            "repairing the saved schedule for {}: {reason}",
+            due.name
+        ));
+        match job.schedule.next_after(now) {
+            Ok(next) => {
+                self.claim(due, next);
+            }
+            Err(error) => self.repair(&due.name, &format!("{error:#}")),
+        }
+    }
+
+    fn claim(&mut self, due: &Due, next: Option<i64>) -> bool {
+        match self.store.claim(due, next) {
+            Ok(true) => true,
+            Ok(false) => {
+                log(format!(
+                    "the saved schedule for {} changed before dispatch; skipping this run",
+                    due.name
+                ));
+                false
+            }
+            Err(error) => {
+                log(format!(
+                    "could not save the dispatch of {}: {error:#}",
+                    due.name
+                ));
+                false
+            }
+        }
+    }
+
+    fn spawn(&mut self, name: &str, job: &Module) {
+        let source = job.source.clone();
+        let directory = self.directory.clone();
+        let control = Arc::new(JobControl::new());
+        let worker_control = Arc::clone(&control);
+        let sender = self.outcome_sender.clone();
+        let worker_name = name.to_owned();
+        let started = Utc::now().timestamp();
+        let handle = thread::Builder::new()
+            .name("module-worker".into())
+            .spawn(move || {
+                log(format!("running {worker_name}"));
+                let began = Instant::now();
+                let result = runner::run(&directory, &worker_name, &source, &worker_control)
+                    .map_err(|error| format!("{error:#}"));
+                let duration = began.elapsed();
+                let _ = sender.send(JobOutcome {
+                    name: worker_name,
+                    started,
+                    duration,
+                    interrupted: worker_control.stopped(),
+                    result,
+                });
+            });
+        match handle {
+            Ok(handle) => {
+                self.active = Some(ActiveJob {
+                    name: name.to_owned(),
+                    started,
+                    handle,
+                    control,
+                });
+            }
+            Err(error) => log(format!("could not start the job for {name}: {error}")),
+        }
+    }
+
+    fn collect_outcome(&mut self) {
+        let outcome = match self.outcomes.try_recv() {
+            Ok(outcome) => outcome,
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => return,
+        };
+        self.record(outcome);
+        if let Some(job) = self.active.take() {
+            join(job.handle);
+        }
+    }
+
+    fn shutdown(&mut self) -> ExitCode {
+        let Some(job) = self.active.take() else {
+            return self.exit_code();
+        };
+        log(format!(
+            "waiting up to {}s for the active job {}",
+            self.grace.as_secs(),
+            job.name
+        ));
+        let outcome = match self.outcomes.recv_timeout(self.grace) {
+            Ok(outcome) => Some(outcome),
+            Err(_) => {
+                log(format!(
+                    "job {} is still running; asking its process group to terminate",
+                    job.name
+                ));
+                job.control.stop();
+                job.control.terminate();
+                match self.outcomes.recv_timeout(KILL_GRACE) {
+                    Ok(outcome) => Some(outcome),
+                    Err(_) => {
+                        log(format!(
+                            "job {} did not terminate; killing its process group",
+                            job.name
+                        ));
+                        job.control.kill();
+                        self.outcomes.recv_timeout(KILL_GRACE).ok()
+                    }
+                }
+            }
+        };
+        match outcome {
+            Some(outcome) => {
+                self.record(outcome);
+                join(job.handle);
+            }
+            None => {
+                log(format!(
+                    "job {} is still running; exiting without waiting for it",
+                    job.name
+                ));
+                self.record(JobOutcome {
+                    name: job.name,
+                    started: job.started,
+                    duration: Duration::ZERO,
+                    interrupted: false,
+                    result: Err("did not stop before shutdown".into()),
+                });
+            }
+        }
+        self.exit_code()
+    }
+
+    fn record(&mut self, outcome: JobOutcome) {
+        let duration = format_duration(outcome.duration);
+        let status = match (&outcome.result, outcome.interrupted) {
+            (Ok(()), _) => {
+                log(format!("completed {} in {duration}", outcome.name));
+                "ok"
+            }
+            (Err(error), true) => {
+                log(format!(
+                    "interrupted {} after {duration}: {error}",
+                    outcome.name
+                ));
+                "interrupted"
+            }
+            (Err(error), false) => {
+                self.failures += 1;
+                log(format!("{} failed after {duration}: {error}", outcome.name));
+                "failed"
+            }
+        };
+        let error = outcome.result.as_ref().err().map(String::as_str);
+        let run = RunRecord {
+            started: outcome.started,
+            status,
+            duration_ms: outcome.duration.as_millis() as i64,
+            error,
+        };
+        if let Err(error) = self.store.record_run(&outcome.name, &run) {
+            log(format!(
+                "could not record the run of {}: {error:#}",
+                outcome.name
+            ));
+        }
+    }
+
+    fn exit_code(&self) -> ExitCode {
+        if self.failures == 0 {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn format_duration(duration: Duration) -> String {
+    if duration.as_secs() >= 1 {
+        format!("{:.3}s", duration.as_secs_f64())
+    } else {
+        format!("{} ms", duration.as_millis())
+    }
 }
 
 fn open_state_dir(path: &Path) -> Result<PathBuf> {
@@ -129,10 +597,21 @@ fn lock_state(state: &Path) -> Result<File> {
 
 fn watch(directory: &Path, sender: SyncSender<()>) -> Result<RecommendedWatcher> {
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
-        match event {
-            Ok(event) if event.kind.is_access() => return,
-            Err(error) => eprintln!("moduled: watch error: {error}"),
-            _ => (),
+        let event = match event {
+            Ok(event) => event,
+            Err(error) => {
+                log(format!("watch error: {error}"));
+                return;
+            }
+        };
+        if event.kind.is_access() {
+            return;
+        }
+        // Only script writes can change the schedule. Ignoring other files (such as a
+        // log written by a script inside the watched directory) avoids a full rescan
+        // on every run.
+        if !event.paths.iter().any(|path| Language::is_script(path)) {
+            return;
         }
         let _ = sender.try_send(());
     })?;
@@ -140,94 +619,8 @@ fn watch(directory: &Path, sender: SyncSender<()>) -> Result<RecommendedWatcher>
     Ok(watcher)
 }
 
-fn schedule(
-    directory: &Path,
-    store: &mut Store,
-    wake: &Receiver<()>,
-    stopping: &AtomicBool,
-    worker: &mut Option<JoinHandle<()>>,
-) -> Result<()> {
-    let mut current = Scan::default();
-    let mut last_scan_error = None;
-    let mut scan_again = true;
-    let mut next_scan = Instant::now();
-    while !stopping.load(Ordering::Relaxed) {
-        if scan_again || Instant::now() >= next_scan {
-            match module::scan(directory, Utc::now()) {
-                Ok(scan) => {
-                    for (name, error) in &scan.errors {
-                        if current.errors.get(name) != Some(error) {
-                            eprintln!("moduled: ignoring {name:?}: {error}");
-                        }
-                    }
-                    store
-                        .reconcile(&scan)
-                        .context("reconcile module schedules")?;
-                    current = scan;
-                    last_scan_error = None;
-                }
-                Err(error) => {
-                    let message = format!("{error:#}");
-                    if last_scan_error.as_ref() != Some(&message) {
-                        eprintln!("moduled: scan failed; pausing dispatch: {message}");
-                    }
-                    last_scan_error = Some(message);
-                }
-            }
-            next_scan = Instant::now() + RESCAN_INTERVAL;
-        }
-        if worker.as_ref().is_some_and(|job| job.is_finished()) {
-            join(worker.take().expect("worker just checked"));
-        }
-        let now = Utc::now();
-        if worker.is_none()
-            && last_scan_error.is_none()
-            && !stopping.load(Ordering::Relaxed)
-            && let Some(due) = store.due(now.timestamp(), &current)?
-        {
-            let job = current
-                .modules
-                .get(&due.name)
-                .context("missing scheduled module snapshot")?;
-            ensure!(
-                job.digest == due.digest,
-                "revision mismatch for {:?}",
-                due.name
-            );
-            // A saved occurrence may have been calculated by an older cron parser.
-            if !job.schedule.matches_timestamp(due.at)? {
-                let saved = chrono::DateTime::from_timestamp(due.at, 0)
-                    .context("invalid saved cron timestamp")?;
-                store
-                    .claim(&due, job.schedule.next_after(saved)?)
-                    .context("correct saved cron occurrence")?;
-                continue;
-            }
-            let next = job.schedule.next_after(now)?;
-            store.claim(&due, next).context("persist dispatch claim")?;
-            let name = due.name;
-            let source = job.source.clone();
-            let directory = directory.to_path_buf();
-            *worker = Some(
-                thread::Builder::new()
-                    .name("module-worker".into())
-                    .spawn(move || {
-                        eprintln!("moduled: running {name:?}");
-                        match runner::run(&directory, &name, &source) {
-                            Ok(()) => eprintln!("moduled: completed {name:?}"),
-                            Err(error) => eprintln!("moduled: {name:?}: {error:#}"),
-                        }
-                    })
-                    .context("start module worker")?,
-            );
-        }
-        scan_again = wake.recv_timeout(TICK).is_ok();
-    }
-    Ok(())
-}
-
 fn join(job: JoinHandle<()>) {
     if job.join().is_err() {
-        eprintln!("moduled: module worker panicked");
+        log("module worker panicked");
     }
 }

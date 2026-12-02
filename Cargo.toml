@@ -18,5 +18,9 @@ notify = "8"
 rhai = { version = "1.27", features = ["no_module"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 
+[target.'cfg(unix)'.dependencies]
+# Safe wrappers around killpg(2) for terminating a job's process group on shutdown.
+nix = { version = "0.32", default-features = false, features = ["signal"] }
+
 [dev-dependencies]
 tempfile = "3"

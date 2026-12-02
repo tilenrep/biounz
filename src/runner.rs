@@ -5,11 +5,15 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use mlua::chunk::ChunkMode;
 use mlua::{HookTriggers, Lua, LuaOptions, StdLib, Value, VmState};
-use rhai::{Array, Engine, EvalAltResult, ImmutableString, Position};
+#[cfg(test)]
+use rhai::Position;
+use rhai::{Array, Dynamic, Engine, EvalAltResult, ImmutableString, NativeCallContext};
 
 use crate::module::Language;
 
@@ -22,16 +26,116 @@ const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
 // Globals that could load more code or hide a VM error from the instruction hook.
 const REMOVED_LUA_GLOBALS: [&str; 5] = ["load", "loadfile", "dofile", "pcall", "xpcall"];
 
-pub fn run(directory: &Path, name: &str, source: &str) -> Result<()> {
-    let source = source.trim_start_matches('\u{feff}');
-    match Language::from_path(Path::new(name)).context("unsupported script extension")? {
-        Language::Rhai => run_rhai(directory, name, source),
-        Language::Lua => run_lua(directory, name, source),
+/// Coordinates shutdown with the job that is currently running.
+///
+/// The scheduling thread stops a job after a grace period and can signal its
+/// process group (or process tree on Windows) without waiting forever.
+pub struct JobControl {
+    stopped: AtomicBool,
+    child: Mutex<Option<u32>>,
+}
+
+impl Default for JobControl {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
-fn run_rhai(directory: &Path, name: &str, source: &str) -> Result<()> {
-    let engine = engine(directory, MAX_OPERATIONS);
+impl JobControl {
+    pub fn new() -> Self {
+        Self {
+            stopped: AtomicBool::new(false),
+            child: Mutex::new(None),
+        }
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+    }
+
+    fn child(&self) -> std::sync::MutexGuard<'_, Option<u32>> {
+        self.child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Registers the child process. Returns false when shutdown already started.
+    fn attach(&self, pid: u32) -> bool {
+        let mut child = self.child();
+        if self.stopped() {
+            return false;
+        }
+        *child = Some(pid);
+        true
+    }
+
+    fn detach(&self, pid: u32) {
+        let mut child = self.child();
+        if *child == Some(pid) {
+            *child = None;
+        }
+    }
+
+    /// Asks the running child's process group to terminate.
+    pub fn terminate(&self) {
+        if let Some(pid) = *self.child() {
+            signal(pid, false);
+        }
+    }
+
+    /// Kills the running child's process group.
+    pub fn kill(&self) {
+        if let Some(pid) = *self.child() {
+            signal(pid, true);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn signal(pid: u32, force: bool) {
+    use nix::sys::signal::{Signal, killpg};
+    use nix::unistd::Pid;
+
+    let signal = if force {
+        Signal::SIGKILL
+    } else {
+        Signal::SIGTERM
+    };
+    let _ = killpg(Pid::from_raw(pid as i32), signal);
+}
+
+#[cfg(windows)]
+fn signal(pid: u32, force: bool) {
+    // Windows has no POSIX process groups; taskkill ends the whole process tree.
+    let mut command = Command::new("taskkill");
+    command.args(["/PID", &pid.to_string(), "/T"]);
+    if force {
+        command.arg("/F");
+    }
+    let _ = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(not(any(unix, windows)))]
+fn signal(_pid: u32, _force: bool) {}
+
+pub fn run(directory: &Path, name: &str, source: &str, control: &Arc<JobControl>) -> Result<()> {
+    let source = source.trim_start_matches('\u{feff}');
+    match Language::from_path(Path::new(name)).context("unsupported script extension")? {
+        Language::Rhai => run_rhai(directory, name, source, control),
+        Language::Lua => run_lua(directory, name, source, control),
+    }
+}
+
+fn run_rhai(directory: &Path, name: &str, source: &str, control: &Arc<JobControl>) -> Result<()> {
+    let engine = engine(directory, MAX_OPERATIONS, control);
     let mut script = engine
         .compile(source)
         .map_err(|err| anyhow::anyhow!("script syntax: {err}"))?;
@@ -41,51 +145,68 @@ fn run_rhai(directory: &Path, name: &str, source: &str) -> Result<()> {
         .map_err(|err| anyhow::anyhow!("script error: {err}"))
 }
 
-fn engine(directory: &Path, max_operations: u64) -> Engine {
+fn engine(directory: &Path, max_operations: u64, control: &Arc<JobControl>) -> Engine {
     let mut engine = Engine::new();
     engine.set_max_operations(max_operations);
+    let interrupted = Arc::clone(control);
+    engine.on_progress(move |_| {
+        if interrupted.stopped() {
+            Some(Dynamic::UNIT)
+        } else {
+            None
+        }
+    });
     engine.register_fn("host_os", || std::env::consts::OS);
     engine.register_fn("host_arch", || std::env::consts::ARCH);
 
     let root = directory.to_path_buf();
-    engine.register_fn("path_exists", move |path: &str| -> ScriptResult<bool> {
-        root.join(path)
-            .try_exists()
-            .map_err(|err| script_error(format!("check {path:?}: {err}")))
-    });
-    let root = directory.to_path_buf();
-    engine.register_fn("read_text", move |path: &str| -> ScriptResult<String> {
-        read_text(&root.join(path)).map_err(|err| script_error(format!("read {path:?}: {err}")))
-    });
-    let root = directory.to_path_buf();
     engine.register_fn(
-        "append_text",
-        move |path: &str, text: &str| -> ScriptResult<()> {
-            append_text(&root.join(path), text.as_bytes())
-                .map_err(|err| script_error(format!("append to {path:?}: {err}")))
+        "path_exists",
+        move |ctx: NativeCallContext, path: &str| -> ScriptResult<bool> {
+            root.join(path)
+                .try_exists()
+                .map_err(|err| script_error_at(&ctx, format!("check {path:?}: {err}")))
         },
     );
     let root = directory.to_path_buf();
     engine.register_fn(
+        "read_text",
+        move |ctx: NativeCallContext, path: &str| -> ScriptResult<String> {
+            read_text(&root.join(path))
+                .map_err(|err| script_error_at(&ctx, format!("read {path:?}: {err}")))
+        },
+    );
+    let root = directory.to_path_buf();
+    engine.register_fn(
+        "append_text",
+        move |ctx: NativeCallContext, path: &str, text: &str| -> ScriptResult<()> {
+            append_text(&root.join(path), text.as_bytes())
+                .map_err(|err| script_error_at(&ctx, format!("append to {path:?}: {err}")))
+        },
+    );
+    let root = directory.to_path_buf();
+    let job = Arc::clone(control);
+    engine.register_fn(
         "run_command",
-        move |program: &str, args: Array| -> ScriptResult<rhai::INT> {
+        move |ctx: NativeCallContext, program: &str, args: Array| -> ScriptResult<rhai::INT> {
             let args = args
                 .into_iter()
                 .map(|arg| {
-                    arg.try_cast::<ImmutableString>()
-                        .ok_or_else(|| script_error("run_command arguments must be strings".into()))
+                    arg.try_cast::<ImmutableString>().ok_or_else(|| {
+                        script_error_at(&ctx, "run_command arguments must be strings".into())
+                    })
                 })
                 .collect::<ScriptResult<Vec<_>>>()?;
-            command(&root, program, args.iter().map(|arg| arg.as_str()))
+            command(&root, program, args.iter().map(|arg| arg.as_str()), &job)
                 .map(rhai::INT::from)
-                .map_err(|err| script_error(format!("{err:#}")))
+                .map_err(|err| script_error_at(&ctx, format!("{err:#}")))
         },
     );
     engine
 }
 
-fn run_lua(directory: &Path, name: &str, source: &str) -> Result<()> {
-    let lua = build_lua(directory).map_err(lua_error)?;
+fn run_lua(directory: &Path, name: &str, source: &str, control: &Arc<JobControl>) -> Result<()> {
+    let lua = build_lua(directory, control).map_err(lua_error)?;
     let function = lua
         .load(source)
         .set_name(name)
@@ -97,7 +218,7 @@ fn run_lua(directory: &Path, name: &str, source: &str) -> Result<()> {
         .map_err(|err| anyhow::anyhow!("script error: {err}"))
 }
 
-fn build_lua(directory: &Path) -> mlua::Result<Lua> {
+fn build_lua(directory: &Path, control: &Arc<JobControl>) -> mlua::Result<Lua> {
     let libraries = StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8;
     let lua = Lua::new_with(libraries, LuaOptions::default())?;
     lua.set_memory_limit(LUA_MEMORY_LIMIT)?;
@@ -108,9 +229,13 @@ fn build_lua(directory: &Path) -> mlua::Result<Lua> {
     }
     const HOOK_INTERVAL: u32 = 1_000;
     let remaining = Cell::new(MAX_OPERATIONS / u64::from(HOOK_INTERVAL));
+    let interrupted = Arc::clone(control);
     lua.set_hook(
         HookTriggers::new().every_nth_instruction(HOOK_INTERVAL),
         move |_, _| {
+            if interrupted.stopped() {
+                return Err(mlua::Error::runtime("shutdown requested"));
+            }
             let ticks = remaining.get().saturating_sub(1);
             remaining.set(ticks);
             if ticks == 0 {
@@ -158,11 +283,12 @@ fn build_lua(directory: &Path) -> mlua::Result<Lua> {
         })?,
     )?;
     let root = directory.to_path_buf();
+    let job = Arc::clone(control);
     globals.set(
         "run_command",
         lua.create_function(move |_, (program, args): (String, mlua::Table)| {
             let args = lua_command_args(args)?;
-            command(&root, &program, args.values().map(String::as_str))
+            command(&root, &program, args.values().map(String::as_str), &job)
                 .map_err(|err| mlua::Error::runtime(format!("{err:#}")))
         })?,
     )?;
@@ -222,6 +348,7 @@ fn command<'a>(
     directory: &Path,
     program: &str,
     args: impl IntoIterator<Item = &'a str>,
+    control: &Arc<JobControl>,
 ) -> Result<i32> {
     let path = Path::new(program);
     anyhow::ensure!(
@@ -233,21 +360,36 @@ fn command<'a>(
         .current_dir(directory)
         .stdin(Stdio::null())
         .args(args);
-    // The daemon handles terminal Ctrl-C and waits for any active job.
+    // A new process group lets the daemon terminate the whole command tree.
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0000_0200); // CREATE_NEW_PROCESS_GROUP
-    let status = command
-        .status()
+    let mut child = command
+        .spawn()
         .with_context(|| format!("start {program:?}"))?;
+    let pid = child.id();
+    if !control.attach(pid) {
+        // Shutdown began while the child was starting.
+        signal(pid, true);
+    }
+    let status = child
+        .wait()
+        .with_context(|| format!("wait for {program:?}"))?;
+    control.detach(pid);
     status
         .code()
         .with_context(|| format!("{program:?} terminated without an exit code: {status}"))
 }
 
+#[cfg(test)]
 fn script_error(message: String) -> Box<EvalAltResult> {
     EvalAltResult::ErrorRuntime(message.into(), Position::NONE).into()
+}
+
+/// Keeps the file and line of the failing call when a host function reports an error.
+fn script_error_at(context: &NativeCallContext<'_>, message: String) -> Box<EvalAltResult> {
+    EvalAltResult::ErrorRuntime(message.into(), context.call_position()).into()
 }
 
 #[cfg(test)]
@@ -255,6 +397,19 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    fn control() -> Arc<JobControl> {
+        Arc::new(JobControl::new())
+    }
+
+    // Tests exercise the interpreter directly with a control that is never stopped.
+    fn run(directory: &Path, name: &str, source: &str) -> Result<()> {
+        super::run(directory, name, source, &control())
+    }
+
+    fn engine(directory: &Path, max_operations: u64) -> Engine {
+        super::engine(directory, max_operations, &control())
+    }
 
     #[test]
     fn registered_functions_and_relative_paths_work() -> Result<()> {
@@ -484,6 +639,36 @@ mod tests {
                 .to_string()
                 .contains("/usr/bin/apt-get exited with status 100")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_stopped_job_interrupts_runaway_scripts() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        for (name, source) in [("loop.rhai", "loop {}"), ("loop.lua", "while true do end")] {
+            let control = control();
+            control.stop();
+            let error = super::run(root.path(), name, source, &control).unwrap_err();
+            let message = error.to_string().to_lowercase();
+            assert!(
+                message.contains("terminat") || message.contains("shutdown"),
+                "{name}: {error}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn host_errors_report_the_script_line() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let error = run(
+            root.path(),
+            "line.rhai",
+            "let first = 1;\nread_text(\"missing\");",
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("line 2"), "{message}");
         Ok(())
     }
 
