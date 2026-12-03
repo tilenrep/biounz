@@ -3,7 +3,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use pilot_proto::boxed;
-use pilot_proto::config::ServerConfig;
+use pilot_proto::config::{ModuledConfig, ServerConfig};
 use pilot_proto::conn::Connection;
 use pilot_proto::message::{Envelope, Msg, ProcEntry, SysInfo};
 use pilot_proto::transport::BoxStream;
@@ -15,18 +15,30 @@ async fn start_server(root: &Path) -> (Child, Connection<BoxStream>) {
         audit_log: Some(root.join("audit.log")),
         ..ServerConfig::default()
     };
+    start_server_config(root, config, None).await
+}
+
+async fn start_server_config(
+    root: &Path,
+    config: ServerConfig,
+    fake_bin: Option<&Path>,
+) -> (Child, Connection<BoxStream>) {
     let config_path = root.join("server.json");
     config.save(&config_path).unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_pilotd"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pilotd"));
+    command
         .arg("--config")
         .arg(&config_path)
         .arg("--stdio")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn pilotd --stdio");
+        .stderr(Stdio::piped());
+    if let Some(fake_bin) = fake_bin {
+        let path = std::env::var("PATH").unwrap_or_default();
+        command.env("PATH", format!("{}:{path}", fake_bin.display()));
+    }
+    let mut child = command.spawn().expect("spawn pilotd --stdio");
     let stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     let stream = boxed(tokio::io::join(stdout, stdin));
@@ -348,6 +360,157 @@ fn pilotd_help_is_available() {
     assert!(help.contains("Usage"));
     assert!(help.contains("serve"));
     assert!(help.contains("stdio"));
+}
+
+#[cfg(unix)]
+fn write_script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, body).unwrap();
+    let mut perms = std::fs::metadata(path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(path, perms).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn moduled_status_parses_check_and_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let script = root.join("fake-moduled");
+    write_script(
+        &script,
+        "#!/bin/sh\nif [ \"$1\" = \"--check\" ]; then\n  echo 'alpha: next 2026-01-01T00:00:00Z, last 2025-12-31T23:00:00Z ok in 4 ms'\n  echo 'broken: skipped: bad cron'\n  echo '2 modules, 1 with problems'\n  exit 1\nfi\nexit 0\n",
+    );
+    let state = root.join("state");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::write(state.join("daemon.lock"), b"").unwrap();
+    let config = ServerConfig {
+        file_roots: vec![root.clone()],
+        audit_log: Some(root.join("audit.log")),
+        moduled: ModuledConfig {
+            enabled: true,
+            binary: script.display().to_string(),
+            modules: Some(root.join("modules")),
+            state: Some(state.clone()),
+            service: None,
+        },
+        ..ServerConfig::default()
+    };
+    let (child, mut conn) = start_server_config(&root, config, None).await;
+
+    let status: pilot_proto::message::ModuledStatusResult =
+        conn.call(Msg::ModuledStatus).await.unwrap();
+    assert!(status.running);
+    assert_eq!(status.check_exit, 1);
+    assert_eq!(status.summary, "2 modules, 1 with problems");
+    assert_eq!(status.modules.len(), 2);
+    let alpha = status.modules.iter().find(|m| m.name == "alpha").unwrap();
+    assert_eq!(alpha.next.as_deref(), Some("2026-01-01T00:00:00Z"));
+    assert_eq!(
+        alpha.last.as_deref(),
+        Some("2025-12-31T23:00:00Z ok in 4 ms")
+    );
+    let broken = status.modules.iter().find(|m| m.name == "broken").unwrap();
+    assert_eq!(broken.problem.as_deref(), Some("bad cron"));
+    assert!(status.check_output.contains("note: running detected"));
+    assert!(status
+        .check_output
+        .contains("alpha: next 2026-01-01T00:00:00Z"));
+
+    conn.disconnect().await.unwrap();
+    stop(child).await;
+    let audit = std::fs::read_to_string(root.join("audit.log")).unwrap();
+    assert!(audit.contains("\"request\":\"moduled_status\""));
+    assert!(audit.contains("\"outcome\":\"ok\""));
+}
+
+#[tokio::test]
+async fn moduled_disabled_returns_unsupported() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (child, mut conn) = start_server(&root).await;
+    let err = conn.request(Msg::ModuledStatus).await.unwrap_err();
+    let remote = err.downcast_ref::<pilot_proto::RemoteError>().unwrap();
+    assert_eq!(remote.code, "unsupported");
+    assert!(remote.message.contains("disabled"));
+    conn.disconnect().await.unwrap();
+    stop(child).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn moduled_action_without_service_returns_unsupported() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let script = root.join("fake-moduled");
+    write_script(&script, "#!/bin/sh\nexit 0\n");
+    let config = ServerConfig {
+        file_roots: vec![root.clone()],
+        moduled: ModuledConfig {
+            enabled: true,
+            binary: script.display().to_string(),
+            service: None,
+            ..ModuledConfig::default()
+        },
+        ..ServerConfig::default()
+    };
+    let (child, mut conn) = start_server_config(&root, config, None).await;
+    let err = conn
+        .request(Msg::ModuledAction {
+            action: "restart".into(),
+        })
+        .await
+        .unwrap_err();
+    let remote = err.downcast_ref::<pilot_proto::RemoteError>().unwrap();
+    assert_eq!(remote.code, "unsupported");
+    assert!(remote.message.contains("service"));
+    conn.disconnect().await.unwrap();
+    stop(child).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn moduled_action_uses_fake_systemctl() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let script = root.join("fake-moduled");
+    write_script(&script, "#!/bin/sh\nexit 0\n");
+    let bin = root.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    write_script(
+        &bin.join("systemctl"),
+        "#!/bin/sh\nif [ \"$1\" = \"is-active\" ]; then echo active; exit 0; fi\necho \"called $@\"\nexit 0\n",
+    );
+    let config = ServerConfig {
+        file_roots: vec![root.clone()],
+        moduled: ModuledConfig {
+            enabled: true,
+            binary: script.display().to_string(),
+            service: Some("moduled.service".into()),
+            ..ModuledConfig::default()
+        },
+        ..ServerConfig::default()
+    };
+    let (child, mut conn) = start_server_config(&root, config, Some(&bin)).await;
+
+    let status: pilot_proto::message::ModuledStatusResult =
+        conn.call(Msg::ModuledStatus).await.unwrap();
+    assert!(status.running);
+    assert_eq!(status.service.as_deref(), Some("moduled.service"));
+
+    let result: pilot_proto::message::ModuledActionResult = conn
+        .call(Msg::ModuledAction {
+            action: "restart".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.action, "restart");
+    assert!(result.running);
+    assert!(result.output.contains("called restart moduled.service"));
+    assert!(result.output.contains("is-active: true"));
+
+    conn.disconnect().await.unwrap();
+    stop(child).await;
 }
 
 #[tokio::test]

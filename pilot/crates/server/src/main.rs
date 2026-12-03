@@ -8,6 +8,7 @@ mod exec;
 mod files;
 mod logging;
 mod logs;
+mod moduled;
 mod procs;
 mod protocol;
 mod services;

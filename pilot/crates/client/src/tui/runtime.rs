@@ -6,7 +6,8 @@ use pilot_proto::config::ClientConfig;
 use pilot_proto::conn::Welcome;
 use pilot_proto::identity::decode_public_key;
 use pilot_proto::message::{
-    FsListing, FsReadResult, Msg, ProcEntry, ServiceActionOutput, ServiceUnit, SysInfo,
+    FsListing, FsReadResult, ModuledActionResult, ModuledStatusResult, Msg, ProcEntry,
+    ServiceActionOutput, ServiceUnit, SysInfo,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -330,6 +331,35 @@ impl Runtime {
                             } else {
                                 format!("{message} — {}", out.output.lines().next().unwrap_or(""))
                             }));
+                        }
+                        Err(err) => {
+                            let _ = ui.send(UiMsg::Error(err));
+                        }
+                    }
+                });
+            }
+            Cmd::ModuledStatus => {
+                self.request::<ModuledStatusResult>(Msg::ModuledStatus, UiMsg::ModuledStatus);
+            }
+            Cmd::ModuledAction(action) => {
+                let Some(handle) = self.control.clone() else {
+                    self.error("not connected");
+                    return;
+                };
+                let ui = self.ui.clone();
+                tokio::spawn(async move {
+                    let result = handle
+                        .request(Msg::ModuledAction {
+                            action: action.clone(),
+                        })
+                        .await
+                        .and_then(|value| {
+                            serde_json::from_value::<ModuledActionResult>(value)
+                                .map_err(|e| e.to_string())
+                        });
+                    match result {
+                        Ok(out) => {
+                            let _ = ui.send(UiMsg::ModuledActionDone(out));
                         }
                         Err(err) => {
                             let _ = ui.send(UiMsg::Error(err));

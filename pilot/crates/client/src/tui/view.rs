@@ -29,6 +29,7 @@ pub fn view(state: &State, frame: &mut Frame) {
         Screen::Files => draw_files(state, frame, chunks[1]),
         Screen::Processes => draw_processes(state, frame, chunks[1]),
         Screen::Services => draw_services(state, frame, chunks[1]),
+        Screen::Moduled => draw_moduled(state, frame, chunks[1]),
         Screen::Logs => draw_logs(state, frame, chunks[1]),
         Screen::Help => draw_help(state, frame, chunks[1]),
         Screen::Settings => draw_settings(state, frame, chunks[1]),
@@ -95,7 +96,7 @@ fn draw_header(state: &State, frame: &mut Frame, area: Rect) {
     let tabs = Tabs::new(
         Screen::ALL
             .iter()
-            .map(|s| Line::from(format!("{} {}", s.number(), s.title()))),
+            .map(|s| Line::from(format!("{} {}", s.key_hint(), s.title()))),
     )
     .select(Some(state.screen.index()))
     .highlight_style(
@@ -174,6 +175,9 @@ fn hints(state: &State) -> String {
         }
         Screen::Services => {
             "r refresh  s start  S stop  R restart  d details  / filter  q back".into()
+        }
+        Screen::Moduled => {
+            "r refresh  s start  x stop  R restart  l logs  enter details  / filter  q back".into()
         }
         Screen::Logs => {
             "o open source  r reopen  f follow  / filter  c clear  w save  PgUp/PgDn scroll  esc close".into()
@@ -919,6 +923,176 @@ fn draw_services(state: &State, frame: &mut Frame, area: Rect) {
     );
 }
 
+fn draw_moduled(state: &State, frame: &mut Frame, area: Rect) {
+    if !state.moduled_capable() {
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from(Span::styled(
+                    "moduled is not available on this server",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+                Line::from("Enable it in server.json and restart pilotd:"),
+                Line::from(""),
+                Line::from("  \"moduled\": {"),
+                Line::from("    \"enabled\": true,"),
+                Line::from("    \"binary\": \"moduled\","),
+                Line::from("    \"service\": \"moduled.service\""),
+                Line::from("  }"),
+                Line::from(""),
+                Line::from("The server advertises the `moduled` capability only when enabled."),
+            ])
+            .block(Block::default().borders(Borders::ALL).title("Moduled"))
+            .wrap(Wrap { trim: false }),
+            area,
+        );
+        return;
+    }
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(7),
+            Constraint::Min(5),
+            Constraint::Length(8),
+        ])
+        .split(area);
+    let status = state.moduled.status.as_ref();
+    let mut header = Vec::new();
+    header.push(Line::from(vec![
+        Span::styled("daemon  ", Style::default().fg(Color::DarkGray)),
+        match status {
+            Some(status) if status.running => {
+                Span::styled("running", Style::default().fg(Color::Green))
+            }
+            Some(_) => Span::styled("stopped", Style::default().fg(Color::Red)),
+            None => Span::styled("unknown", Style::default().fg(Color::DarkGray)),
+        },
+    ]));
+    header.push(Line::from(format!(
+        "service {}",
+        status
+            .and_then(|status| status.service.as_deref())
+            .unwrap_or("(none; lifecycle actions unsupported)")
+    )));
+    header.push(Line::from(format!(
+        "binary  {}",
+        status
+            .map(|status| status.binary.as_str())
+            .unwrap_or("(press r to query)")
+    )));
+    if let Some(status) = status {
+        header.push(Line::from(format!("check   exit {}", status.check_exit)));
+        header.push(Line::from(format!(
+            "summary {}",
+            if status.summary.is_empty() {
+                "-"
+            } else {
+                &status.summary
+            }
+        )));
+    }
+    if !state.moduled.message.is_empty() {
+        header.push(Line::from(Span::styled(
+            state.moduled.message.clone(),
+            Style::default().fg(Color::Cyan),
+        )));
+    }
+    frame.render_widget(
+        Paragraph::new(header)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title("moduled daemon"),
+            )
+            .wrap(Wrap { trim: false }),
+        rows[0],
+    );
+
+    let modules = state.moduled.filtered();
+    let table_rows: Vec<Row> = modules
+        .iter()
+        .map(|module| {
+            let style = if module.problem.is_some() {
+                Style::default().fg(Color::Red)
+            } else {
+                Style::default()
+            };
+            Row::new(vec![
+                Cell::from(module.name.clone()),
+                Cell::from(truncate(module.next.as_deref().unwrap_or("-"), 30)),
+                Cell::from(truncate(module.last.as_deref().unwrap_or("-"), 34)),
+                Cell::from(truncate(module.problem.as_deref().unwrap_or(""), 30)),
+            ])
+            .style(style)
+        })
+        .collect();
+    let filter = if state.moduled.filter.is_empty() {
+        String::new()
+    } else {
+        format!(" /{}", state.moduled.filter)
+    };
+    let table = Table::new(
+        table_rows,
+        [
+            Constraint::Length(26),
+            Constraint::Length(32),
+            Constraint::Length(36),
+            Constraint::Min(16),
+        ],
+    )
+    .header(
+        Row::new(vec!["module", "next", "last", "problem"]).style(
+            Style::default()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::BOLD),
+        ),
+    )
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(format!("Modules ({}){filter}", modules.len())),
+    )
+    .row_highlight_style(Style::default().bg(Color::DarkGray))
+    .highlight_symbol("▶ ");
+    let mut table_state = TableState::default();
+    table_state.select(Some(
+        state.moduled.selected.min(modules.len().saturating_sub(1)),
+    ));
+    frame.render_stateful_widget(table, rows[1], &mut table_state);
+
+    let details = state
+        .moduled
+        .details
+        .clone()
+        .or_else(|| {
+            state.moduled.selected_module().map(|module| {
+                format!(
+                    "{}  next: {}  last: {}  problem: {}",
+                    module.name,
+                    module.next.as_deref().unwrap_or("-"),
+                    module.last.as_deref().unwrap_or("-"),
+                    module.problem.as_deref().unwrap_or("-")
+                )
+            })
+        })
+        .unwrap_or_else(|| {
+            if status.is_some() {
+                "Select a module and press enter for details and check-output tail.".into()
+            } else {
+                "Press r to query moduled --check.".into()
+            }
+        });
+    frame.render_widget(
+        Paragraph::new(details)
+            .block(Block::default().borders(Borders::ALL).title("Details"))
+            .wrap(Wrap { trim: false }),
+        rows[2],
+    );
+}
+
 fn draw_logs(state: &State, frame: &mut Frame, area: Rect) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
@@ -982,7 +1156,7 @@ fn help_widget() -> Paragraph<'static> {
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         )),
-        Line::from("  1-9 screens   tab / shift-tab next/prev screen"),
+        Line::from("  1-9 screens, m/0 moduled   tab / shift-tab next/prev screen"),
         Line::from("  ? help overlay   : command palette   q back/quit   esc back"),
         Line::from("  ctrl-c quit (or cancel a running shell command)"),
         Line::from(""),
@@ -1030,6 +1204,15 @@ fn help_widget() -> Paragraph<'static> {
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from("  r refresh   s start   S stop   R restart   d details   / filter"),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Moduled",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from("  m or 0 open   r refresh   s start   x stop   R restart"),
+        Line::from("  l journal logs for the service   enter module details   / filter"),
         Line::from(""),
         Line::from(Span::styled(
             "Logs",
@@ -1515,7 +1698,7 @@ mod tests {
             server_version: "0.1.0".into(),
             hostname: "h".into(),
             os: "linux".into(),
-            capabilities: vec!["exec".into(), "files".into()],
+            capabilities: vec!["exec".into(), "files".into(), "moduled".into()],
             server_public_key: None,
         });
         state.sysinfo = Some(pilot_proto::message::SysInfo {
@@ -1566,6 +1749,20 @@ mod tests {
                 sub: "running".into(),
                 description: "OpenSSH".into(),
             });
+        state.moduled.status = Some(pilot_proto::message::ModuledStatusResult {
+            running: true,
+            service: Some("moduled.service".into()),
+            binary: "moduled".into(),
+            check_exit: 0,
+            check_output: "alpha: next soon".into(),
+            modules: vec![pilot_proto::message::ModuledModule {
+                name: "alpha".into(),
+                next: Some("soon".into()),
+                last: Some("yesterday ok".into()),
+                problem: None,
+            }],
+            summary: "1 modules, 0 with problems".into(),
+        });
         state.logs.lines.push("a log line".into());
         state.logs.active = true;
         state.active_stream = Some(ActiveStream::Logs);

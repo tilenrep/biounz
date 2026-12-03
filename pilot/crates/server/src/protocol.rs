@@ -14,7 +14,7 @@ use crate::audit;
 use crate::cancel::CancelToken;
 use crate::context::ServerContext;
 use crate::errors::{to_err_msg, HandlerError};
-use crate::{exec, files, logs, procs, services, sysinfo};
+use crate::{exec, files, logs, moduled, procs, services, sysinfo};
 
 pub type SharedWriter = Arc<Mutex<FrameWriter<WriteHalf<BoxStream>>>>;
 
@@ -447,7 +447,25 @@ async fn dispatch(msg: Msg, ctx: &ServerContext) -> Result<Msg> {
             require(ctx.config.features.services, "services")?;
             Ok(Msg::ok(services::action(&unit, &action)?))
         }
+        Msg::ModuledStatus => {
+            require_moduled(ctx)?;
+            Ok(Msg::ok(moduled::status(&ctx.config.moduled).await?))
+        }
+        Msg::ModuledAction { action } => {
+            require_moduled(ctx)?;
+            Ok(Msg::ok(
+                moduled::action(&ctx.config.moduled, &action).await?,
+            ))
+        }
         _ => Err(HandlerError::unsupported("request is not valid in this state").into()),
+    }
+}
+
+fn require_moduled(ctx: &ServerContext) -> Result<()> {
+    if ctx.config.moduled.enabled {
+        Ok(())
+    } else {
+        Err(HandlerError::unsupported("moduled integration is disabled in server.json").into())
     }
 }
 

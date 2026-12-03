@@ -35,6 +35,17 @@ fn binary_help_keygen_fingerprint_and_profiles() {
     let help = String::from_utf8_lossy(&help.stdout);
     assert!(help.contains("Usage"));
     assert!(help.contains("probe"));
+    assert!(help.contains("moduled"));
+
+    let moduled_help = run(&["moduled", "--help"]);
+    assert!(moduled_help.status.success());
+    let moduled_help = String::from_utf8_lossy(&moduled_help.stdout);
+    assert!(moduled_help.contains("status"));
+    assert!(moduled_help.contains("start"));
+    assert!(moduled_help.contains("restart"));
+    let status_help = run(&["moduled", "status", "--help"]);
+    assert!(status_help.status.success());
+    assert!(String::from_utf8_lossy(&status_help.stdout).contains("--json"));
 
     let keygen = run(&["keygen", "--out", identity.to_str().unwrap()]);
     assert!(keygen.status.success(), "{keygen:?}");
@@ -358,4 +369,107 @@ async fn unauthorized_client_gets_clear_handshake_error() {
         "stderr was: {stderr}"
     );
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+}
+
+#[tokio::test]
+async fn cli_moduled_status_json_over_noise() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let client_identity = Identity::generate().unwrap();
+    let server_identity = Identity::generate().unwrap();
+    let client_key = client_identity.public_key().to_vec();
+    let server_public = server_identity.public_b64();
+    let identity_path = root.join("identity.key");
+    client_identity.save(&identity_path, true).unwrap();
+    let config_path = root.join("client.json");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let config = ClientConfig {
+        profiles: vec![Profile::new(
+            "box",
+            Transport::Direct {
+                host: "127.0.0.1".into(),
+                port: addr.port(),
+                server_public_key: Some(server_public.clone()),
+            },
+        )],
+        ..ClientConfig::default()
+    };
+    config.save(&config_path).unwrap();
+
+    let status = pilot_proto::message::ModuledStatusResult {
+        running: true,
+        service: Some("moduled.service".into()),
+        binary: "moduled".into(),
+        check_exit: 0,
+        check_output: "alpha: next soon".into(),
+        modules: vec![pilot_proto::message::ModuledModule {
+            name: "alpha".into(),
+            next: Some("soon".into()),
+            last: None,
+            problem: None,
+        }],
+        summary: "1 modules, 0 with problems".into(),
+    };
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let handshake =
+            pilot_proto::handshake_responder(socket, &server_identity, |key| key == client_key)
+                .await
+                .unwrap();
+        let (mut read, mut write) = tokio::io::split(handshake.stream);
+        let mut reader = pilot_proto::framing::FrameReader::new(&mut read);
+        let hello = reader.next().await.unwrap().unwrap();
+        let mut writer = pilot_proto::framing::FrameWriter::new(&mut write);
+        writer
+            .send(&pilot_proto::message::Envelope::new(
+                hello.id,
+                pilot_proto::message::Msg::Welcome {
+                    server_version: "test".into(),
+                    hostname: "fake".into(),
+                    os: "linux".into(),
+                    capabilities: vec!["moduled".into()],
+                    server_public_key: Some(server_public),
+                },
+            ))
+            .await
+            .unwrap();
+        let request = reader.next().await.unwrap().unwrap();
+        assert!(matches!(
+            request.msg,
+            pilot_proto::message::Msg::ModuledStatus
+        ));
+        writer
+            .send(&pilot_proto::message::Envelope::new(
+                request.id,
+                pilot_proto::message::Msg::ok(status),
+            ))
+            .await
+            .unwrap();
+    });
+
+    let output = tokio::process::Command::new(pilot())
+        .arg("--config")
+        .arg(&config_path)
+        .arg("--identity")
+        .arg(&identity_path)
+        .arg("moduled")
+        .arg("status")
+        .arg("box")
+        .arg("--json")
+        .output()
+        .await
+        .expect("run pilot moduled status");
+    assert!(
+        output.status.success(),
+        "status failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["running"], true);
+    assert_eq!(json["service"], "moduled.service");
+    assert_eq!(json["modules"][0]["name"], "alpha");
+    assert_eq!(json["summary"], "1 modules, 0 with problems");
+    server.await.unwrap();
 }
