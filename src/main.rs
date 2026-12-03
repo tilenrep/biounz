@@ -10,9 +10,9 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -178,6 +178,7 @@ fn timestamp(at: i64) -> String {
 struct Signals {
     stopping: AtomicBool,
     count: AtomicUsize,
+    active: Mutex<Option<Arc<JobControl>>>,
 }
 
 impl Signals {
@@ -185,11 +186,13 @@ impl Signals {
         let signals = Arc::new(Self {
             stopping: AtomicBool::new(false),
             count: AtomicUsize::new(0),
+            active: Mutex::new(None),
         });
         let handler = Arc::clone(&signals);
         ctrlc::set_handler(move || {
             if handler.count.fetch_add(1, Ordering::SeqCst) >= 1 {
-                log("second shutdown signal; exiting now");
+                log("second shutdown signal; terminating the active job and exiting now");
+                handler.kill_active();
                 std::process::exit(130);
             }
             handler.stopping.store(true, Ordering::SeqCst);
@@ -201,6 +204,25 @@ impl Signals {
 
     fn stopping(&self) -> bool {
         self.stopping.load(Ordering::SeqCst)
+    }
+
+    fn set_active(&self, control: Option<Arc<JobControl>>) {
+        *self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = control;
+    }
+
+    fn kill_active(&self) {
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(control) = active.as_ref() {
+            // Stopping first also terminates a child that starts while we exit.
+            control.stop();
+            control.kill();
+        }
     }
 }
 
@@ -253,7 +275,9 @@ impl Daemon {
 
     fn run(&mut self) -> ExitCode {
         let (events, wake) = mpsc::sync_channel(1);
-        let _watcher = match watch(&self.directory, events) {
+        // Keep a sender in this scope: when the watcher cannot be installed, the
+        // channel would otherwise disconnect and turn every wait into a busy loop.
+        let _watcher = match watch(&self.directory, events.clone()) {
             Ok(watcher) => Some(watcher),
             Err(error) => {
                 log(format!(
@@ -273,7 +297,7 @@ impl Daemon {
             if self.active.is_none() && self.last_scan_error.is_none() && !self.signals.stopping() {
                 self.dispatch();
             }
-            scan_again = wake.recv_timeout(TICK).is_ok();
+            scan_again = wait_for_change(&wake);
         }
         self.shutdown()
     }
@@ -297,7 +321,7 @@ impl Daemon {
             }
             self.warnings.clone_from(&scan.warnings);
         }
-        if let Err(error) = self.store.reconcile(&scan) {
+        if let Err(error) = self.store.reconcile(&scan, now) {
             self.note_scan_error(format!("save schedules: {error:#}"));
             return;
         }
@@ -381,6 +405,9 @@ impl Daemon {
     /// Deletes a damaged row; the next scan adds the module back with a fresh occurrence.
     fn repair(&mut self, name: &str, reason: &str) {
         log(format!("repairing the saved schedule for {name}: {reason}"));
+        // The cached module still carries the first occurrence from when it was parsed.
+        // Forget it so the next scan recomputes the occurrence from the current time.
+        self.current.forget(name);
         if let Err(error) = self.store.delete(name) {
             log(format!(
                 "could not repair the saved schedule for {name}: {error:#}"
@@ -394,9 +421,13 @@ impl Daemon {
             due.name
         ));
         match job.schedule.next_after(now) {
-            Ok(next) => {
-                self.claim(due, next);
+            Ok(Some(next)) => {
+                self.claim(due, Some(next));
             }
+            Ok(None) => self.repair(
+                &due.name,
+                "the saved occurrence is unusable; adding the module again",
+            ),
             Err(error) => self.repair(&due.name, &format!("{error:#}")),
         }
     }
@@ -429,6 +460,8 @@ impl Daemon {
         let sender = self.outcome_sender.clone();
         let worker_name = name.to_owned();
         let started = Utc::now().timestamp();
+        // Publish the control before the worker starts so a second signal can reach it.
+        self.signals.set_active(Some(Arc::clone(&control)));
         let handle = thread::Builder::new()
             .name("module-worker".into())
             .spawn(move || {
@@ -454,23 +487,68 @@ impl Daemon {
                     control,
                 });
             }
-            Err(error) => log(format!("could not start the job for {name}: {error}")),
+            Err(error) => {
+                self.signals.set_active(None);
+                log(format!("could not start the job for {name}: {error}"));
+            }
         }
     }
 
     fn collect_outcome(&mut self) {
-        let outcome = match self.outcomes.try_recv() {
-            Ok(outcome) => outcome,
-            Err(TryRecvError::Empty | TryRecvError::Disconnected) => return,
-        };
+        match self.outcomes.try_recv() {
+            Ok(outcome) => self.finish(outcome),
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => self.collect_finished_worker(),
+        }
+    }
+
+    fn finish(&mut self, outcome: JobOutcome) {
         self.record(outcome);
         if let Some(job) = self.active.take() {
+            self.signals.set_active(None);
             join(job.handle);
         }
     }
 
+    /// Reaps a worker that ended without sending an outcome. The daemon keeps its own
+    /// sender alive, so without this check a panic would wedge dispatch forever.
+    fn collect_finished_worker(&mut self) {
+        let Some(job) = self.active.as_ref() else {
+            return;
+        };
+        if !job.handle.is_finished() {
+            return;
+        }
+        let job = self.active.take().expect("checked above");
+        self.signals.set_active(None);
+        let panicked = job.handle.join().is_err();
+        // The worker sends immediately before it exits; prefer that outcome if present.
+        if let Ok(outcome) = self.outcomes.try_recv() {
+            self.record(outcome);
+            return;
+        }
+        if panicked {
+            log(format!(
+                "the job for {} panicked; recording a failed run",
+                job.name
+            ));
+        } else {
+            log(format!(
+                "the job for {} ended without a result; recording a failed run",
+                job.name
+            ));
+        }
+        self.record(JobOutcome {
+            name: job.name,
+            started: job.started,
+            duration: Duration::ZERO,
+            interrupted: false,
+            result: Err("worker panicked".into()),
+        });
+    }
+
     fn shutdown(&mut self) -> ExitCode {
         let Some(job) = self.active.take() else {
+            self.signals.set_active(None);
             return self.exit_code();
         };
         log(format!(
@@ -519,6 +597,7 @@ impl Daemon {
                 });
             }
         }
+        self.signals.set_active(None);
         self.exit_code()
     }
 
@@ -638,5 +717,31 @@ fn watch(directory: &Path, sender: SyncSender<()>) -> Result<RecommendedWatcher>
 fn join(job: JoinHandle<()>) {
     if job.join().is_err() {
         log("module worker panicked");
+    }
+}
+
+/// Waits for a watcher event, turning a disconnected channel into one normal tick.
+fn wait_for_change(wake: &Receiver<()>) -> bool {
+    match wake.recv_timeout(TICK) {
+        Ok(()) => true,
+        Err(RecvTimeoutError::Timeout) => false,
+        Err(RecvTimeoutError::Disconnected) => {
+            thread::sleep(TICK);
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_disconnected_wake_channel_waits_instead_of_spinning() {
+        let (sender, wake) = mpsc::channel();
+        drop(sender);
+        let started = Instant::now();
+        assert!(!wait_for_change(&wake));
+        assert!(started.elapsed() >= TICK);
     }
 }
