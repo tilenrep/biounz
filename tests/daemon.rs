@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::Path;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Output};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -135,6 +135,14 @@ fn rewind_schedule(root: &Path, name: &str, at: i64) -> Result<()> {
     )?;
     ensure!(changes == 1, "no saved schedule for {name:?}");
     Ok(())
+}
+
+fn run_check(root: &Path) -> Result<Output> {
+    Ok(Command::new(env!("CARGO_BIN_EXE_moduled"))
+        .current_dir(root)
+        .env("PATH", "")
+        .arg("--check")
+        .output()?)
 }
 
 #[test]
@@ -498,5 +506,84 @@ fn check_mode_lists_schedules_and_reports_invalid_scripts() -> Result<()> {
         .output()?;
     ensure!(output.status.success(), "--check rejected valid scripts");
     assert!(!output.stdout.is_empty());
+    Ok(())
+}
+
+#[test]
+fn check_mode_reports_scripts_that_cannot_compile() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let modules = root.path().join("modules");
+    fs::create_dir(&modules)?;
+    fs::write(
+        modules.join("good.rhai"),
+        "// schedule: 0 3 * * SUN\nprint(1);\n",
+    )?;
+    fs::write(modules.join("bad.rhai"), "// schedule: now\nlet = ;\n")?;
+    fs::write(
+        modules.join("bad.lua"),
+        "-- schedule: now\nprint(\"unterminated\n",
+    )?;
+
+    let output = run_check(root.path())?;
+    ensure!(
+        !output.status.success(),
+        "--check accepted scripts that cannot compile"
+    );
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(stdout.contains("good.rhai: next "), "{stdout}");
+    assert!(
+        stdout.contains("bad.rhai: problem: script syntax:"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("bad.lua: problem: script syntax:"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("3 modules, 2 with problems"), "{stdout}");
+    Ok(())
+}
+
+#[test]
+fn check_mode_accepts_a_missing_modules_directory() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let output = run_check(root.path())?;
+    ensure!(
+        output.status.success(),
+        "--check failed before the daemon created modules/: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(
+        stdout.contains("warning: modules directory modules does not exist"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("0 modules, 0 with problems"), "{stdout}");
+    Ok(())
+}
+
+#[test]
+fn check_mode_reports_a_saved_pending_occurrence_as_due() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let modules = root.path().join("modules");
+    fs::create_dir(&modules)?;
+    deploy(&modules, "job.rhai", "output", "ran")?;
+    let mut daemon = Daemon::start(root.path())?;
+    daemon.wait_for(&root.path().join("output"), "ran\n")?;
+    daemon.stop()?;
+
+    // Leap day 2024 stands for an occurrence that is saved but not yet consumed.
+    rewind_schedule(root.path(), "job.rhai", 1_709_164_800)?;
+    let output = run_check(root.path())?;
+    ensure!(
+        output.status.success(),
+        "--check failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(
+        stdout.contains("job.rhai: next 2024-02-29T00:00:00Z (pending)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains(", last "), "{stdout}");
     Ok(())
 }

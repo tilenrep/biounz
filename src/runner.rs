@@ -134,6 +134,26 @@ pub fn run(directory: &Path, name: &str, source: &str, control: &Arc<JobControl>
     }
 }
 
+/// Compiles a module without running it, so `--check` reports what the daemon would reject.
+pub fn validate(directory: &Path, name: &str, source: &str) -> Result<()> {
+    let source = source.trim_start_matches('\u{feff}');
+    let control = Arc::new(JobControl::new());
+    match Language::from_path(Path::new(name)).context("unsupported script extension")? {
+        Language::Rhai => engine(directory, MAX_OPERATIONS, &control)
+            .compile(source)
+            .map(|_| ())
+            .map_err(|err| anyhow::anyhow!("script syntax: {err}")),
+        Language::Lua => build_lua(directory, &control)
+            .map_err(lua_error)?
+            .load(source)
+            .set_name(name)
+            .set_mode(ChunkMode::Text)
+            .into_function()
+            .map(|_| ())
+            .map_err(|err| anyhow::anyhow!("script syntax: {err}")),
+    }
+}
+
 fn run_rhai(directory: &Path, name: &str, source: &str, control: &Arc<JobControl>) -> Result<()> {
     let engine = engine(directory, MAX_OPERATIONS, control);
     let mut script = engine
@@ -535,6 +555,27 @@ mod tests {
         let root = tempfile::tempdir()?;
         for (name, source) in [("bad.lua", "print("), ("bad.rhai", "let = ;")] {
             let error = run(root.path(), name, source).unwrap_err();
+            assert!(
+                error.to_string().starts_with("script syntax:"),
+                "{name}: {error}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn validate_compiles_modules_without_running_them() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        for (name, source) in [
+            ("ok.rhai", "append_text(\"ran\", \"yes\");"),
+            ("ok.lua", "append_text('ran', 'yes')"),
+        ] {
+            super::validate(root.path(), name, source)?;
+        }
+        assert!(!root.path().join("ran").exists());
+
+        for (name, source) in [("bad.rhai", "let = ;"), ("bad.lua", "print(\"unterminated")] {
+            let error = super::validate(root.path(), name, source).unwrap_err();
             assert!(
                 error.to_string().starts_with("script syntax:"),
                 "{name}: {error}"
