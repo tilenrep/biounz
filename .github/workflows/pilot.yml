@@ -1,0 +1,41 @@
+name: Pilot
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "pilot/**"
+      - ".github/workflows/pilot.yml"
+  pull_request:
+    paths:
+      - "pilot/**"
+      - ".github/workflows/pilot.yml"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: pilot
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable
+      - run: rustup default stable
+      - run: rustup component add rustfmt clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --all-targets
+      - run: cargo build --locked --release
+
+  msrv:
+    # Keep the pilot workspace building on the MSRV declared in its Cargo.toml.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.89.0 --profile minimal
+      - run: rustup override set 1.89.0
+      - run: cargo check --locked --all-targets
