@@ -27,6 +27,13 @@ pub struct LastRun {
     pub error: Option<String>,
 }
 
+/// A module's persisted schedule and run history, as read by `--check`.
+pub struct SavedSchedule {
+    /// The pending occurrence, or `None` when the module has no saved future run.
+    pub next_at: Option<i64>,
+    pub last_run: Option<LastRun>,
+}
+
 /// What a finished job should record for its module.
 pub struct RunRecord<'a> {
     pub started: i64,
@@ -125,8 +132,9 @@ impl Store {
     }
 }
 
-/// Reads run history without taking the state lock, so `--check` can run beside the daemon.
-pub fn read_history(path: &Path) -> Result<BTreeMap<String, LastRun>> {
+/// Reads saved schedules and run history without taking the state lock, so `--check`
+/// can run beside the daemon.
+pub fn read_schedules(path: &Path) -> Result<BTreeMap<String, SavedSchedule>> {
     if !path.exists() {
         return Ok(BTreeMap::new());
     }
@@ -137,17 +145,24 @@ pub fn read_history(path: &Path) -> Result<BTreeMap<String, LastRun>> {
     .with_context(|| format!("open {}", path.display()))?;
     db.busy_timeout(BUSY_TIMEOUT)?;
     let mut query = db.prepare(
-        "SELECT name, last_run, last_status, last_duration_ms, last_error
-         FROM schedules WHERE last_run IS NOT NULL",
+        "SELECT name, next_at, last_run, last_status, last_duration_ms, last_error
+         FROM schedules",
     )?;
     let rows = query.query_map([], |row| {
+        let last_run = match row.get::<_, Option<i64>>(2)? {
+            Some(at) => Some(LastRun {
+                at,
+                status: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                duration_ms: row.get(4)?,
+                error: row.get(5)?,
+            }),
+            None => None,
+        };
         Ok((
             row.get::<_, String>(0)?,
-            LastRun {
-                at: row.get(1)?,
-                status: row.get(2)?,
-                duration_ms: row.get(3)?,
-                error: row.get(4)?,
+            SavedSchedule {
+                next_at: row.get(1)?,
+                last_run,
             },
         ))
     })?;
@@ -411,12 +426,36 @@ mod tests {
         )?;
         drop(store);
 
-        let history = read_history(&db)?;
-        let run = &history["job.rhai"];
+        let saved = read_schedules(&db)?;
+        let schedule = &saved["job.rhai"];
+        assert_eq!(schedule.next_at, Some(100));
+        let run = schedule.last_run.as_ref().unwrap();
         assert_eq!(run.at, 100);
         assert_eq!(run.status, "failed");
         assert_eq!(run.duration_ms, Some(42));
         assert_eq!(run.error.as_deref(), Some("boom"));
+        Ok(())
+    }
+
+    #[test]
+    fn saved_schedules_without_history_are_readable() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = tmp.path().join("test.sqlite3");
+        let scan = Scan {
+            modules: BTreeMap::from([(
+                "job.rhai".to_owned(),
+                Module::parse("// schedule: now".into(), Language::Rhai, at(100))?.into(),
+            )]),
+            ..Scan::default()
+        };
+        let mut store = Store::open(&db, tmp.path())?;
+        store.reconcile(&scan)?;
+        drop(store);
+
+        let saved = read_schedules(&db)?;
+        assert_eq!(saved["job.rhai"].next_at, Some(100));
+        assert!(saved["job.rhai"].last_run.is_none());
+        assert!(read_schedules(&tmp.path().join("missing.sqlite3"))?.is_empty());
         Ok(())
     }
 

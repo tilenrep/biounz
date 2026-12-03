@@ -5,6 +5,7 @@ mod runner;
 mod store;
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -100,27 +101,46 @@ fn run(args: Args) -> Result<ExitCode> {
 
 /// Validates the scripts without taking the state lock, so it can run beside the daemon.
 fn check(args: &Args) -> Result<ExitCode> {
-    let directory = args
-        .modules
-        .canonicalize()
-        .context("resolve modules directory")?;
+    let directory = match args.modules.canonicalize() {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // The daemon creates the default `modules/` on first start.
+            println!(
+                "warning: modules directory {} does not exist",
+                args.modules.display()
+            );
+            println!("0 modules, 0 with problems");
+            return Ok(ExitCode::SUCCESS);
+        }
+        Err(error) => return Err(error).context("resolve modules directory"),
+    };
     let now = Utc::now();
     let scan = module::scan(&directory, now, &Scan::default())?;
-    let history = store::read_history(&args.state.join("schedule.sqlite3"))
+    let saved = store::read_schedules(&args.state.join("schedule.sqlite3"))
         .inspect_err(|error| log(format!("run history unavailable: {error:#}")))
         .unwrap_or_default();
 
     for warning in &scan.warnings {
         println!("warning: {warning}");
     }
+    let mut problems = scan.errors.len();
     for (name, module) in &scan.modules {
-        let next = match module.schedule.next_after(now) {
-            Ok(Some(at)) => timestamp(at),
-            Ok(None) => "next content change".to_owned(),
-            Err(error) => format!("unavailable: {error:#}"),
+        if let Err(error) = runner::validate(&directory, name, &module.source) {
+            println!("{name}: problem: {error:#}");
+            problems += 1;
+            continue;
+        }
+        let next = match saved.get(name).and_then(|saved| saved.next_at) {
+            Some(at) if at <= now.timestamp() => format!("{} (pending)", timestamp(at)),
+            _ => match module.schedule.next_after(now) {
+                Ok(Some(at)) => timestamp(at),
+                Ok(None) => "next content change".to_owned(),
+                Err(error) => format!("unavailable: {error:#}"),
+            },
         };
-        let last = history
+        let last = saved
             .get(name)
+            .and_then(|saved| saved.last_run.as_ref())
             .map(|run| format!(", last {}", describe_run(run)))
             .unwrap_or_default();
         println!("{name}: next {next}{last}");
@@ -128,12 +148,8 @@ fn check(args: &Args) -> Result<ExitCode> {
     for (name, error) in &scan.errors {
         println!("{name}: skipped: {error}");
     }
-    println!(
-        "{} modules, {} with problems",
-        scan.modules.len(),
-        scan.errors.len()
-    );
-    Ok(if scan.errors.is_empty() {
+    println!("{} modules, {problems} with problems", scan.modules.len());
+    Ok(if problems == 0 {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
