@@ -47,6 +47,11 @@ fn main() -> Result<()> {
                 fingerprint.as_deref(),
             ))
         }
+        Some(Command::Moduled { command }) => {
+            let identity = cli::load_identity(&identity_path)?;
+            let runtime = runtime()?;
+            runtime.block_on(cli::moduled(&config_path, &identity, command))
+        }
         Some(Command::Probe { profile, yes }) => {
             let identity = cli::load_identity(&identity_path)?;
             let runtime = runtime()?;

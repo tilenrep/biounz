@@ -72,6 +72,40 @@ impl Default for Features {
     }
 }
 
+/// Optional integration with the `moduled` scheduler daemon. Pilot invokes the
+/// binary and (optionally) systemd; it never opens the scheduler database.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModuledConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Absolute path or bare binary name looked up on PATH.
+    #[serde(default = "default_moduled_binary")]
+    pub binary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modules: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<PathBuf>,
+    /// Optional systemd unit used for lifecycle actions and logs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+}
+
+fn default_moduled_binary() -> String {
+    "moduled".to_string()
+}
+
+impl Default for ModuledConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            binary: default_moduled_binary(),
+            modules: None,
+            state: None,
+            service: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ServerConfig {
     /// Address used by `pilotd serve` when `--listen` is not given.
@@ -89,6 +123,8 @@ pub struct ServerConfig {
     /// Optional append-only JSON-lines audit log. Created 0600.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_log: Option<PathBuf>,
+    #[serde(default)]
+    pub moduled: ModuledConfig,
     #[serde(default)]
     pub features: Features,
 }
@@ -109,6 +145,7 @@ impl Default for ServerConfig {
             authorized_clients: Vec::new(),
             file_roots: default_roots(),
             audit_log: None,
+            moduled: ModuledConfig::default(),
             features: Features::default(),
         }
     }
@@ -150,6 +187,24 @@ impl ServerConfig {
         for root in &self.file_roots {
             if !root.is_absolute() {
                 bail!("file root {} must be an absolute path", root.display());
+            }
+        }
+        if self.moduled.binary.trim().is_empty() {
+            bail!("moduled.binary must not be empty");
+        }
+        for (name, path) in [
+            ("moduled.modules", self.moduled.modules.as_ref()),
+            ("moduled.state", self.moduled.state.as_ref()),
+        ] {
+            if let Some(path) = path {
+                if !path.is_absolute() {
+                    bail!("{name} must be an absolute path when set");
+                }
+            }
+        }
+        if let Some(service) = &self.moduled.service {
+            if service.trim().is_empty() {
+                bail!("moduled.service must not be empty when set");
             }
         }
         for client in &self.authorized_clients {
@@ -204,6 +259,9 @@ impl ServerConfig {
             out.push(caps::LOGS.to_string());
         }
         out.push(caps::DIRECT_NOISE.to_string());
+        if self.moduled.enabled {
+            out.push(caps::MODULED.to_string());
+        }
         out
     }
 }
@@ -474,6 +532,52 @@ mod tests {
         assert_eq!(loaded, config);
         assert!(loaded.features.exec);
         assert!(loaded.capabilities().contains(&"files".to_string()));
+    }
+
+    #[test]
+    fn moduled_config_validation() {
+        let good = ServerConfig {
+            moduled: ModuledConfig {
+                enabled: true,
+                binary: "moduled".into(),
+                modules: Some(PathBuf::from("/srv/modules")),
+                state: Some(PathBuf::from("/var/lib/moduled")),
+                service: Some("moduled.service".into()),
+            },
+            ..ServerConfig::default()
+        };
+        good.validate().unwrap();
+        assert!(good.capabilities().contains(&"moduled".to_string()));
+
+        let no_binary = ServerConfig {
+            moduled: ModuledConfig {
+                binary: "  ".into(),
+                ..ModuledConfig::default()
+            },
+            ..ServerConfig::default()
+        };
+        assert!(no_binary.validate().is_err());
+
+        let relative = ServerConfig {
+            moduled: ModuledConfig {
+                modules: Some(PathBuf::from("modules")),
+                ..ModuledConfig::default()
+            },
+            ..ServerConfig::default()
+        };
+        assert!(relative.validate().is_err());
+
+        let empty_service = ServerConfig {
+            moduled: ModuledConfig {
+                service: Some(" ".into()),
+                ..ModuledConfig::default()
+            },
+            ..ServerConfig::default()
+        };
+        assert!(empty_service.validate().is_err());
+        assert!(!ServerConfig::default()
+            .capabilities()
+            .contains(&"moduled".to_string()));
     }
 
     #[test]
