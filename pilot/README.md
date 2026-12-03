@@ -175,6 +175,70 @@ Noise inside SSH** — the SSH channel already provides encryption and server
 authentication. The TUI shows the transport and encryption source in the status
 bar.
 
+## Managing moduled
+
+`pilot` can inspect and manage the [`moduled`](../README.md) scheduler daemon
+running on a target server. It stays deliberately decoupled: `pilotd` invokes
+the configured `moduled` binary and, optionally, systemd. It never reads or
+writes the scheduler's SQLite database.
+
+Enable it in `server.json` on the target server (all fields except `enabled` are
+optional):
+
+```json
+{
+  "moduled": {
+    "enabled": true,
+    "binary": "moduled",
+    "modules": "/home/me/modules",
+    "state": "/home/me/.moduled",
+    "service": "moduled.service"
+  }
+}
+```
+
+- `binary` is an absolute path or a bare name on `PATH`.
+- `modules` and `state` must be absolute when set; they are passed as
+  `--modules` and `--state` to `moduled --check`.
+- `service` is the systemd unit used for `start`/`stop`/`restart` and journal
+  logs. Without it, lifecycle actions return a clear `unsupported` error;
+  running state falls back to `<state>/daemon.lock` (best effort).
+- The server advertises the `moduled` capability in `Welcome` only when
+  `enabled` is true. Disabled or absent config returns `unsupported`.
+
+CLI examples:
+
+```sh
+pilot moduled status prod
+pilot moduled status prod --json
+pilot moduled start prod
+pilot moduled stop prod
+pilot moduled restart prod
+```
+
+`status` runs `moduled --check` (10 s timeout, 1 MiB output cap), parses module
+`next`/`last`/`skipped`/`problem` lines and the trailing
+`N modules, M with problems` summary, and reports the exit code. Running state
+uses `systemctl is-active <service>` when a service is configured; otherwise it
+reports whether the state lock file exists.
+
+TUI: press `m` or `0` for the **Moduled** screen.
+
+| Key | Action |
+|---|---|
+| `r` | Refresh status |
+| `s` | Start (confirmation) |
+| `x` | Stop (confirmation) |
+| `R` | Restart (confirmation) |
+| `l` | Open Logs prefilled with the journal unit |
+| `Enter` | Module details / check-output tail |
+| `/` | Filter modules |
+| `q` / `Esc` | Back |
+
+Lifecycle actions run `systemctl` as the `pilotd` user. A root-run daemon can
+manage system units; an unprivileged daemon generally cannot (use a user unit or
+grant suitable privileges explicitly). `pilot` does not use `systemctl --user`.
+
 ## TUI
 
 Launch with no subcommand:
@@ -184,11 +248,13 @@ pilot
 ```
 
 Screens: **1** Connections · **2** Dashboard · **3** Shell · **4** Files ·
-**5** Processes · **6** Services · **7** Logs · **8** Help · **9** Settings.
+**5** Processes · **6** Services · **m/0** Moduled · **7** Logs · **8** Help ·
+**9** Settings.
 
 | Key | Action |
 |---|---|
 | `1`…`9` | Jump to screen |
+| `m` / `0` | Moduled scheduler screen |
 | `Tab` / `Shift-Tab` | Next / previous screen |
 | `?` | Help overlay with every binding |
 | `:` | Command palette (`:files`, `:connect prod`, `:screen 7`, …) |
@@ -230,7 +296,7 @@ else `~/.config/pilot`:
 ```
 client.json   saved profiles, last screen/profile
 identity.key  client X25519 identity (0600)
-server.json   server listen address, allowlist, file roots, features
+server.json   server listen address, allowlist, file roots, features, moduled
 server.key    server X25519 identity (0600)
 ```
 

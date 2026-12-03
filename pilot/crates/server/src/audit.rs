@@ -125,6 +125,8 @@ pub fn describe(msg: &Msg) -> (&'static str, String) {
             ),
         ),
         Msg::LogsClose => ("logs_close", String::new()),
+        Msg::ModuledStatus => ("moduled_status", String::new()),
+        Msg::ModuledAction { action } => ("moduled_action", action.clone()),
         Msg::Disconnect => ("disconnect", String::new()),
         Msg::Hello { .. } => ("hello", String::new()),
         Msg::Welcome { .. } => ("welcome", String::new()),

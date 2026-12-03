@@ -7,7 +7,7 @@ use base64::Engine;
 use clap::{Parser, Subcommand};
 use pilot_proto::config::{client_config_path, config_dir, ClientConfig, Profile, Transport};
 use pilot_proto::identity::{decode_public_key, default_client_key_path, normalize_fingerprint};
-use pilot_proto::message::{Msg, SysInfo};
+use pilot_proto::message::{ModuledActionResult, ModuledStatusResult, Msg, SysInfo};
 use pilot_proto::Identity;
 use pilot_proto::DEFAULT_DIRECT_PORT;
 
@@ -74,6 +74,31 @@ pub enum Command {
     Profiles {
         #[command(subcommand)]
         command: ProfilesCommand,
+    },
+    /// Inspect or manage the `moduled` scheduler on a server.
+    Moduled {
+        #[command(subcommand)]
+        command: ModuledCommand,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ModuledCommand {
+    /// Show daemon state and the parsed `moduled --check` output.
+    Status {
+        profile: String,
+        /// Print the raw ModuledStatusResult as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    Start {
+        profile: String,
+    },
+    Stop {
+        profile: String,
+    },
+    Restart {
+        profile: String,
     },
 }
 
@@ -234,6 +259,86 @@ pub fn profiles(config_path: &Path, command: ProfilesCommand) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Inspect or manage the configured moduled daemon over the same connection
+/// and TOFU flow as the rest of the CLI.
+pub async fn moduled(
+    config_path: &Path,
+    identity: &Identity,
+    command: ModuledCommand,
+) -> Result<()> {
+    let (profile, action, json) = match command {
+        ModuledCommand::Status { profile, json } => (profile, None, json),
+        ModuledCommand::Start { profile } => (profile, Some("start"), false),
+        ModuledCommand::Stop { profile } => (profile, Some("stop"), false),
+        ModuledCommand::Restart { profile } => (profile, Some("restart"), false),
+    };
+    let connected = connect(config_path, &profile, identity, false, true).await?;
+    let mut conn = connected.conn;
+    match action {
+        None => {
+            let status: ModuledStatusResult = conn.call(Msg::ModuledStatus).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            } else {
+                print_moduled_status(&status);
+            }
+        }
+        Some(action) => {
+            let result: ModuledActionResult = conn
+                .call(Msg::ModuledAction {
+                    action: action.to_string(),
+                })
+                .await?;
+            println!("action:  {}", result.action);
+            println!("running: {}", result.running);
+            if !result.output.is_empty() {
+                println!("output:");
+                println!("{}", result.output);
+            }
+        }
+    }
+    conn.disconnect().await.ok();
+    Ok(())
+}
+
+fn print_moduled_status(status: &ModuledStatusResult) {
+    println!(
+        "moduled:  {}",
+        if status.running { "running" } else { "stopped" }
+    );
+    println!("binary:   {}", status.binary);
+    println!(
+        "service:  {}",
+        status.service.as_deref().unwrap_or("(none)")
+    );
+    println!("check:    exit {}", status.check_exit);
+    if !status.summary.is_empty() {
+        println!("summary:  {}", status.summary);
+    }
+    if status.modules.is_empty() {
+        println!("modules:  none parsed");
+    } else {
+        println!("modules:  {}", status.modules.len());
+        for module in &status.modules {
+            let mut line = format!("  {}", module.name);
+            if let Some(next) = &module.next {
+                line.push_str(&format!("  next {next}"));
+            }
+            if let Some(last) = &module.last {
+                line.push_str(&format!("  last {last}"));
+            }
+            if let Some(problem) = &module.problem {
+                line.push_str(&format!("  PROBLEM {problem}"));
+            }
+            println!("{line}");
+        }
+    }
+    if !status.check_output.is_empty() {
+        println!("check output:");
+        println!("{}", status.check_output);
+    }
 }
 
 /// TOFU trust flow: connect once, show the server fingerprint and the Noise

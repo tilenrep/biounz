@@ -138,6 +138,10 @@ pub enum Msg {
         lines: Option<u32>,
     },
     LogsClose,
+    ModuledStatus,
+    ModuledAction {
+        action: String,
+    },
     Disconnect,
 }
 
@@ -264,6 +268,36 @@ pub struct ServiceUnit {
     pub description: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModuledModule {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModuledStatusResult {
+    pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    pub binary: String,
+    pub check_exit: i32,
+    pub check_output: String,
+    pub modules: Vec<ModuledModule>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModuledActionResult {
+    pub action: String,
+    pub running: bool,
+    pub output: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct ServiceActionOutput {
     pub unit: String,
@@ -280,6 +314,7 @@ pub mod capabilities {
     pub const PROCESSES: &str = "processes";
     pub const SERVICES: &str = "services";
     pub const LOGS: &str = "logs";
+    pub const MODULED: &str = "moduled";
     pub const STREAM_CANCEL: &str = "stream-cancel";
     pub const DIRECT_NOISE: &str = "direct-noise-xx";
 }

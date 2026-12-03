@@ -173,7 +173,7 @@ pilot/
     proto/              # message types, framing, Noise, keys, config, client conn
       src/{lib,message,framing,crypto,identity,config,conn,transport}.rs
     server/             # binary pilotd
-      src/{main,protocol,exec,files,procs,services,logs,sysinfo,audit,cancel,context,errors,logging}.rs
+      src/{main,protocol,exec,files,procs,services,moduled,logs,sysinfo,audit,cancel,context,errors,logging}.rs
       src/files/{linux,legacy}.rs  # fd-anchored ops + canonicalization fallback
     client/             # binary pilot
       src/{main,cli,transport}.rs
@@ -268,6 +268,13 @@ All paths default under `$PILOT_CONFIG_DIR`, else `$XDG_CONFIG_HOME/pilot`, else
   ],
   "file_roots": ["/srv", "/var/log"],
   "audit_log": "/var/log/pilot/audit.jsonl",
+  "moduled": {
+    "enabled": true,
+    "binary": "moduled",
+    "modules": "/srv/modules",
+    "state": "/var/lib/moduled",
+    "service": "moduled.service"
+  },
   "features": {
     "exec": true,
     "files": true,
@@ -285,7 +292,9 @@ and are opened once at startup; invalid roots are logged and skipped. The
 default root is `/` because the tool is for administrators — narrow it in
 production. `audit_log` is optional: when set it is created 0600 and receives
 one JSON line per request (UTC timestamp, client key fingerprint, request kind,
-short target, outcome, duration ms).
+short target, outcome, duration ms). The `moduled` section is optional and
+disabled by default; when present, `binary` must be non-empty, `modules` and
+`state` must be absolute, and `service` must be non-empty if set.
 
 ### 5.2 Client (`client.json`)
 
@@ -396,6 +405,8 @@ described in §4.3. On SSH the transport handshake is the SSH connection itself.
 | `proc_kill` | C→S | request | `pid`, `signal` (`TERM`/`KILL`/`INT`) |
 | `svc_list` | C→S | request | `ServiceUnit[]` |
 | `svc_action` | C→S | request | `unit`, `action` (`start`/`stop`/`restart`/`status`/…) → output/exit code |
+| `moduled_status` | C→S | request | server config → `ModuledStatusResult` (running, service, binary, exit, parsed modules, summary, raw output) |
+| `moduled_action` | C→S | request | `action` (`start`/`stop`/`restart`; requires configured service) → `ModuledActionResult` |
 | `logs_open` | C→S | streaming request | `source: "journal"|"file"`, `target?`, `follow`, `lines?` |
 | `logs_close` | C→S | control during stream | cancels the active log stream |
 | `disconnect` | C→S | request | graceful close |
@@ -463,6 +474,13 @@ Per-request authorization:
 - `features.services` gates `systemctl` listing/actions. Missing `systemctl` or
   a non-systemd host returns `unsupported`; action output and exit code are
   returned even on failure so the TUI can show the real error.
+- `moduled` (optional config section) gates scheduler integration. Status runs
+  the configured binary with `--check` plus `--modules`/`--state` (10 s timeout,
+  1 MiB retained output), parses module lines and the summary, and detects
+  running state with `systemctl is-active <service>` or, without a service,
+  `<state>/daemon.lock` as a best effort. Actions require `moduled.service` and
+  run `systemctl start|stop|restart <service>` (15 s timeout), then report the
+  resulting active state. The daemon never opens the scheduler SQLite database.
 - `features.logs` gates `journalctl` and followed files. File logs are opened
   through the same fd-anchored root helper; unit names and paths are validated,
   child processes run with `LC_ALL=C` and are killed on cancel. Lines are split
@@ -522,6 +540,7 @@ incomplete handshakes.
 | 4 | Files | path, sortable/filterable listing, text view, hex view for binary, editor, mkdir/rename/delete, download/upload, hidden toggle |
 | 5 | Processes | pid/ppid/user/state/cpu%/rss/command table, filter, sort, TERM/KILL/INT confirmation, details |
 | 6 | Services | unit/load/active/sub/description table, filter, start/stop/restart confirmation, details |
+| `m`/`0` | Moduled | scheduler running/service/binary/summary, module `next`/`last`/`problem` table, filter, start/stop/restart confirmation, module details/check-output tail, journal logs shortcut |
 | 7 | Logs | journal unit or file path, follow toggle, filter, clear, save locally, scroll |
 | 8 | Help | full keybinding reference (also available as a `?` overlay) |
 | 9 | Settings | paths, identity fingerprint, pinned server keys (TOFU), clear pin, about |
@@ -563,6 +582,10 @@ Processes: `r` refresh, `s` sort, `/` filter, `Enter` details, `x` SIGTERM,
 
 Services: `r` refresh, `s` start, `S` stop, `R` restart, `d` details, `/` filter.
 
+Moduled: `m`/`0` open, `r` refresh, `s` start, `x` stop, `R` restart,
+`l` journal logs for the service, `Enter` module details/check-output tail,
+`/` filter.
+
 Logs: `o` pick source, `r` reopen, `f` toggle follow, `/` filter, `c` clear,
 `w` save to local file, `Esc` close, `PgUp`/`PgDn` scroll.
 
@@ -576,7 +599,8 @@ Settings: `↑`/`↓` select pin, `x` clear pin.
   clean/partial EOF, large-frame scanning without quadratic rescans, Noise
   handshake between two static keys (including handshake hash/SAS), wrong pinned
   server key, unauthorized client key, key file permissions, config defaults and
-  roundtrips (including `ssh_options`, `scrollback_lines`), remote error typing.
+  roundtrips (including `ssh_options`, `scrollback_lines`, moduled config
+  validation), remote error typing.
 - **server unit tests**: path escape (`..`, absolute outside root), symlink
   escape and symlink-swap rejection, file operations through the fd-anchored
   Linux implementation, recursive mkdir/delete, root deletion refusal,
@@ -590,15 +614,19 @@ Settings: `↑`/`↓` select pin, `x` clear pin.
   --listen 127.0.0.1:0 [--once]`, read the bound port from stderr, and verify
   pinned-key exec, unauthorized client rejection, wrong-pin rejection, and a
   24-connection bogus-handshake burst while a valid client is accepted and
-  answered.
+  answered. Moduled tests use a fake `moduled --check` script (parsed modules,
+  exit code, lock-file running detection), disabled config, a no-service action
+  rejection, and a fake `systemctl` on `PATH` for the action path and audit
+  line.
 - **client**: App update tests for navigation, modals, profile form, palette,
   shell history, TOFU (including SAS), configurable scrollback, and pin
   clearing; render smoke tests for every screen, modal, the palette/help
   overlay, populated screens and a tiny terminal; real-binary tests for
   `--help`, `keygen` (0600 and global `--identity` default), `fingerprint`
   (including global `--identity`), `profiles add/list/pin/remove`, `trust` with
-  `--fingerprint` against an in-process Noise server, headless TUI, and a full
-  `pilot run` over Noise (stdout and exit code).
+  `--fingerprint` against an in-process Noise server, headless TUI including
+  the Moduled screen, `pilot moduled status --json` against an in-process Noise
+  server, and a full `pilot run` over Noise (stdout and exit code).
 - **CI**: `.github/workflows/pilot.yml` runs in `pilot/`: `cargo fmt --check`,
   `cargo clippy --locked --all-targets -- -D warnings`,
   `cargo test --locked --all-targets`, `cargo build --locked --release`, plus an
@@ -678,6 +706,13 @@ safe `rustix` wrappers; process groups use safe std/tokio APIs.
   are written 0600 (directories 0700) but are not encrypted at rest. The host's
   OS access controls are the boundary; protect the client and server hosts,
   especially `identity.key` and `server.key`.
+- **No scheduler database access.** Pilot only invokes the `moduled` binary and
+  systemd. It never reads or writes the SQLite schedule database. This keeps
+  the scheduler schema private and avoids concurrent-writer hazards. Starting
+  and stopping the scheduler runs `systemctl` with the daemon user's
+  privileges: a root-run `pilotd` can manage system units, while an
+  unprivileged daemon generally cannot. `--user` units are deliberately not
+  used in v1 (documented limitation).
 - **Transfer and buffer caps.** Server read/write 8 MiB per request; client
   download/upload 512 MiB per operation; TUI scrollback configurable up to
   100,000 lines; each log chunk 16 KiB. These are deliberate memory bounds, not

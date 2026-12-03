@@ -5,7 +5,10 @@ use base64::Engine;
 use pilot_proto::config::{Profile, Transport};
 use pilot_proto::conn::Welcome;
 use pilot_proto::identity::decode_public_key;
-use pilot_proto::message::{FsEntry, FsListing, ProcEntry, ServiceUnit, SysInfo};
+use pilot_proto::message::{
+    FsEntry, FsListing, ModuledActionResult, ModuledModule, ModuledStatusResult, ProcEntry,
+    ServiceUnit, SysInfo,
+};
 
 use crate::tui::session::Role;
 
@@ -17,19 +20,21 @@ pub enum Screen {
     Files,
     Processes,
     Services,
+    Moduled,
     Logs,
     Help,
     Settings,
 }
 
 impl Screen {
-    pub const ALL: [Screen; 9] = [
+    pub const ALL: [Screen; 10] = [
         Screen::Connections,
         Screen::Dashboard,
         Screen::Shell,
         Screen::Files,
         Screen::Processes,
         Screen::Services,
+        Screen::Moduled,
         Screen::Logs,
         Screen::Help,
         Screen::Settings,
@@ -43,6 +48,7 @@ impl Screen {
             Screen::Files => "Files",
             Screen::Processes => "Processes",
             Screen::Services => "Services",
+            Screen::Moduled => "Moduled",
             Screen::Logs => "Logs",
             Screen::Help => "Help",
             Screen::Settings => "Settings",
@@ -57,9 +63,19 @@ impl Screen {
             Screen::Files => 4,
             Screen::Processes => 5,
             Screen::Services => 6,
+            Screen::Moduled => 0,
             Screen::Logs => 7,
             Screen::Help => 8,
             Screen::Settings => 9,
+        }
+    }
+
+    /// Short key shown in the tab bar. `m`/`0` both open Moduled.
+    pub fn key_hint(self) -> String {
+        if self == Screen::Moduled {
+            "m".to_string()
+        } else {
+            self.number().to_string()
         }
     }
 
@@ -75,6 +91,7 @@ impl Screen {
             "files" | "fs" => Some(Screen::Files),
             "processes" | "procs" | "ps" => Some(Screen::Processes),
             "services" | "svc" => Some(Screen::Services),
+            "moduled" | "modules" | "scheduler" => Some(Screen::Moduled),
             "logs" | "log" => Some(Screen::Logs),
             "help" => Some(Screen::Help),
             "settings" | "about" | "keys" => Some(Screen::Settings),
@@ -588,6 +605,51 @@ impl ServicesState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ModuledState {
+    pub status: Option<ModuledStatusResult>,
+    pub selected: usize,
+    pub filter: String,
+    pub details: Option<String>,
+    pub message: String,
+}
+
+impl ModuledState {
+    pub fn filtered(&self) -> Vec<&ModuledModule> {
+        let Some(status) = &self.status else {
+            return Vec::new();
+        };
+        let needle = self.filter.to_ascii_lowercase();
+        status
+            .modules
+            .iter()
+            .filter(|module| {
+                needle.is_empty()
+                    || module.name.to_ascii_lowercase().contains(&needle)
+                    || module
+                        .problem
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+            })
+            .collect()
+    }
+
+    pub fn selected_module(&self) -> Option<ModuledModule> {
+        self.filtered().get(self.selected).map(|m| (*m).clone())
+    }
+
+    pub fn clamp(&mut self) {
+        let len = self.filtered().len();
+        if len == 0 {
+            self.selected = 0;
+        } else if self.selected >= len {
+            self.selected = len - 1;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogSource {
     Journal,
@@ -666,6 +728,7 @@ pub enum ConfirmAction {
     DeleteFile { path: String, recursive: bool },
     KillProcess { pid: i32, signal: String },
     Service { unit: String, action: String },
+    ModuledAction { action: String },
     ClearPin(String),
     Disconnect,
 }
@@ -1021,6 +1084,8 @@ pub enum Cmd {
         unit: String,
         action: String,
     },
+    ModuledStatus,
+    ModuledAction(String),
     RunCommand(String),
     CancelStream,
     CloseLogs,
@@ -1081,6 +1146,8 @@ pub enum Msg {
     ProcsListed(Vec<ProcEntry>),
     ServicesListed(Vec<ServiceUnit>),
     ServiceActionDone(String),
+    ModuledStatus(ModuledStatusResult),
+    ModuledActionDone(ModuledActionResult),
     StreamData {
         stream: String,
         data_b64: String,
@@ -1114,6 +1181,7 @@ pub struct State {
     pub files: FilesState,
     pub procs: ProcsState,
     pub services: ServicesState,
+    pub moduled: ModuledState,
     pub logs: LogsState,
     pub settings: SettingsState,
     pub modal: Option<Modal>,
@@ -1159,6 +1227,7 @@ impl State {
             },
             procs: ProcsState::default(),
             services: ServicesState::default(),
+            moduled: ModuledState::default(),
             logs: LogsState::default(),
             settings: SettingsState::default(),
             modal: None,
@@ -1217,6 +1286,14 @@ impl State {
         self.status = status.into();
     }
 
+    /// Whether the connected server advertises the moduled capability.
+    pub fn moduled_capable(&self) -> bool {
+        self.welcome
+            .as_ref()
+            .map(|welcome| welcome.capabilities.iter().any(|cap| cap == "moduled"))
+            .unwrap_or(false)
+    }
+
     /// Apply the client.json `scrollback_lines` option (clamped for sanity).
     pub fn set_scrollback(&mut self, limit: usize) {
         let limit = limit.clamp(100, 100_000);
@@ -1229,10 +1306,22 @@ impl State {
             return None;
         }
         self.screen = screen;
-        Some(Cmd::SavePreferences {
+        let mut commands = vec![Cmd::SavePreferences {
             screen,
             profile: self.connection.profile().map(|s| s.to_string()),
-        })
+        }];
+        if screen == Screen::Moduled
+            && self.moduled.status.is_none()
+            && self.control_ready
+            && self.moduled_capable()
+        {
+            commands.push(Cmd::ModuledStatus);
+        }
+        if commands.len() == 1 {
+            commands.pop()
+        } else {
+            Some(Cmd::Batch(commands))
+        }
     }
 }
 
@@ -1270,13 +1359,18 @@ impl App {
                         self.state.control_ready = true;
                         self.state.set_status(format!("connected to {profile}"));
                         self.state.files.cwd = "/".into();
-                        return Some(Cmd::Batch(vec![
+                        self.state.moduled = ModuledState::default();
+                        let mut commands = vec![
                             Cmd::RefreshSysInfo,
                             Cmd::SavePreferences {
                                 screen: self.state.screen,
                                 profile: Some(profile),
                             },
-                        ]));
+                        ];
+                        if self.state.moduled_capable() {
+                            commands.push(Cmd::ModuledStatus);
+                        }
+                        return Some(Cmd::Batch(commands));
                     }
                     Role::Stream => {
                         self.state.stream_ready = true;
@@ -1406,6 +1500,22 @@ impl App {
                 self.state.set_status(message);
                 Some(Cmd::ListServices)
             }
+            Msg::ModuledStatus(status) => {
+                self.state.moduled.status = Some(status);
+                self.state.moduled.details = None;
+                self.state.moduled.clamp();
+                self.state.set_status("moduled status refreshed");
+                None
+            }
+            Msg::ModuledActionDone(result) => {
+                self.state.moduled.message = format!(
+                    "systemctl {}: {}",
+                    result.action,
+                    if result.running { "running" } else { "stopped" }
+                );
+                self.state.set_status(self.state.moduled.message.clone());
+                Some(Cmd::ModuledStatus)
+            }
             Msg::StreamData { stream, data_b64 } => {
                 let data = B64.decode(data_b64).unwrap_or_default();
                 let text = String::from_utf8_lossy(&data);
@@ -1522,6 +1632,13 @@ impl App {
                 self.state.palette = Some(String::new());
                 return None;
             }
+            Key::Char('m')
+                if self.state.screen != Screen::Shell
+                    && !(self.state.screen == Screen::Files
+                        && self.state.files.mode == FileMode::Edit) =>
+            {
+                return self.state.goto_screen(Screen::Moduled);
+            }
             Key::Ctrl('c') if self.state.screen != Screen::Shell => {
                 self.state.should_quit = true;
                 return None;
@@ -1554,6 +1671,7 @@ impl App {
             Screen::Files => self.key_files(key),
             Screen::Processes => self.key_procs(key),
             Screen::Services => self.key_services(key),
+            Screen::Moduled => self.key_moduled(key),
             Screen::Logs => self.key_logs(key),
             Screen::Help => None,
             Screen::Settings => self.key_settings(key),
@@ -1810,6 +1928,7 @@ impl App {
             ConfirmAction::DeleteFile { path, recursive } => Some(Cmd::Delete { path, recursive }),
             ConfirmAction::KillProcess { pid, signal } => Some(Cmd::KillProc { pid, signal }),
             ConfirmAction::Service { unit, action } => Some(Cmd::ServiceAction { unit, action }),
+            ConfirmAction::ModuledAction { action } => Some(Cmd::ModuledAction(action)),
             ConfirmAction::ClearPin(name) => {
                 if let Some(profile) = self.state.profiles.iter_mut().find(|p| p.name == name) {
                     profile.transport.set_server_public_key(None);
@@ -1851,6 +1970,10 @@ impl App {
                     Screen::Services => {
                         self.state.services.filter = value;
                         self.state.services.selected = 0;
+                    }
+                    Screen::Moduled => {
+                        self.state.moduled.filter = value;
+                        self.state.moduled.selected = 0;
                     }
                     Screen::Logs => {
                         self.state.logs.filter = value;
@@ -2534,6 +2657,156 @@ impl App {
         }
     }
 
+    fn key_moduled(&mut self, key: Key) -> Option<Cmd> {
+        if !self.state.moduled_capable() {
+            self.state
+                .set_status("server does not advertise moduled (disabled in server.json)");
+            return None;
+        }
+        let len = self.state.moduled.filtered().len();
+        match key {
+            Key::Down | Key::Char('j') => {
+                if len > 0 {
+                    self.state.moduled.selected = (self.state.moduled.selected + 1) % len;
+                }
+                None
+            }
+            Key::Up | Key::Char('k') => {
+                if len > 0 {
+                    self.state.moduled.selected = (self.state.moduled.selected + len - 1) % len;
+                }
+                None
+            }
+            Key::Home => {
+                self.state.moduled.selected = 0;
+                None
+            }
+            Key::End => {
+                self.state.moduled.selected = len.saturating_sub(1);
+                None
+            }
+            Key::Char('r') => {
+                if self.state.control_ready {
+                    Some(Cmd::ModuledStatus)
+                } else {
+                    self.state.set_status("not connected");
+                    None
+                }
+            }
+            Key::Char('s') | Key::Char('x') | Key::Char('R') => {
+                let action = match key {
+                    Key::Char('s') => "start",
+                    Key::Char('x') => "stop",
+                    _ => "restart",
+                };
+                let service = self
+                    .state
+                    .moduled
+                    .status
+                    .as_ref()
+                    .and_then(|status| status.service.clone());
+                if service.is_none() {
+                    self.state
+                        .set_status("moduled.service is not configured on the server");
+                    return None;
+                }
+                self.state.modal = Some(Modal::Confirm {
+                    title: format!("{action} moduled"),
+                    message: format!(
+                        "systemctl {action} {}?",
+                        service.unwrap_or_else(|| "moduled.service".into())
+                    ),
+                    action: ConfirmAction::ModuledAction {
+                        action: action.to_string(),
+                    },
+                });
+                None
+            }
+            Key::Char('l') => {
+                let service = self
+                    .state
+                    .moduled
+                    .status
+                    .as_ref()
+                    .and_then(|status| status.service.clone());
+                let Some(service) = service else {
+                    self.state
+                        .set_status("no moduled.service configured; cannot open logs");
+                    return None;
+                };
+                if !self.state.stream_ready {
+                    self.state.set_status("stream channel is not connected");
+                    return None;
+                }
+                self.state.logs.source = LogSource::Journal;
+                self.state.logs.target = service.clone();
+                self.state.logs.lines.clear();
+                self.state.logs.filter.clear();
+                self.state.logs.active = true;
+                self.state.active_stream = Some(ActiveStream::Logs);
+                let mut commands = Vec::new();
+                if let Some(cmd) = self.state.goto_screen(Screen::Logs) {
+                    commands.push(cmd);
+                }
+                commands.push(Cmd::OpenLogs {
+                    source: "journal".into(),
+                    target: Some(service),
+                    follow: true,
+                });
+                Some(Cmd::Batch(commands))
+            }
+            Key::Enter | Key::Char('d') => {
+                let Some(module) = self.state.moduled.selected_module() else {
+                    self.state.set_status("no module selected");
+                    return None;
+                };
+                let mut details = format!("module: {}", module.name);
+                details.push_str(&format!(
+                    "\nnext:   {}",
+                    module.next.as_deref().unwrap_or("-")
+                ));
+                details.push_str(&format!(
+                    "\nlast:   {}",
+                    module.last.as_deref().unwrap_or("-")
+                ));
+                details.push_str(&format!(
+                    "\nproblem: {}",
+                    module.problem.as_deref().unwrap_or("-")
+                ));
+                if let Some(status) = &self.state.moduled.status {
+                    if !status.check_output.is_empty() {
+                        let tail: Vec<&str> = status
+                            .check_output
+                            .lines()
+                            .rev()
+                            .take(30)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect();
+                        details.push_str("\n\ncheck output (tail):\n");
+                        details.push_str(&tail.join("\n"));
+                    }
+                    if !status.summary.is_empty() {
+                        details.push_str(&format!("\n\nsummary: {}", status.summary));
+                    }
+                }
+                self.state.moduled.details = Some(details);
+                None
+            }
+            Key::Char('/') | Key::Char('f') => {
+                self.state.modal = Some(Modal::Input {
+                    title: "Filter modules".into(),
+                    prompt: "name or problem substring".into(),
+                    value: self.state.moduled.filter.clone(),
+                    action: InputAction::SetFilter(Screen::Moduled),
+                });
+                None
+            }
+            _ => None,
+        }
+    }
+
     fn key_logs(&mut self, key: Key) -> Option<Cmd> {
         match key {
             Key::Char('o') => {
@@ -2804,6 +3077,10 @@ mod tests {
             PaletteCommand::Screen(Screen::Dashboard)
         );
         assert_eq!(
+            parse_palette("moduled").unwrap(),
+            PaletteCommand::Screen(Screen::Moduled)
+        );
+        assert_eq!(
             parse_palette("connect box").unwrap(),
             PaletteCommand::Connect(Some("box".into()))
         );
@@ -2927,6 +3204,98 @@ mod tests {
         }
         assert_eq!(logs.lines.len(), 2);
         assert_eq!(logs.lines[1], "log 4");
+    }
+
+    fn moduled_status() -> ModuledStatusResult {
+        ModuledStatusResult {
+            running: true,
+            service: Some("moduled.service".into()),
+            binary: "moduled".into(),
+            check_exit: 0,
+            check_output: "alpha: next soon\n1 modules, 0 with problems".into(),
+            modules: vec![ModuledModule {
+                name: "alpha".into(),
+                next: Some("soon".into()),
+                last: Some("yesterday ok".into()),
+                problem: None,
+            }],
+            summary: "1 modules, 0 with problems".into(),
+        }
+    }
+
+    #[test]
+    fn moduled_screen_navigation_capability_and_shortcut() {
+        let mut app = app();
+        app.state.welcome = Some(pilot_proto::Welcome {
+            server_version: "test".into(),
+            hostname: "h".into(),
+            os: "linux".into(),
+            capabilities: vec!["moduled".into()],
+            server_public_key: None,
+        });
+        app.update(Msg::Key(Key::Char('0')));
+        assert_eq!(app.state.screen, Screen::Moduled);
+        app.update(Msg::Key(Key::Char('m')));
+        assert_eq!(app.state.screen, Screen::Moduled);
+
+        // Typing m in the shell stays input, not a screen shortcut.
+        app.update(Msg::Key(Key::Char('3')));
+        app.update(Msg::Key(Key::Char('m')));
+        assert_eq!(app.state.screen, Screen::Shell);
+        assert_eq!(app.state.shell.input, "m");
+    }
+
+    #[test]
+    fn moduled_refresh_action_and_details() {
+        let mut app = app();
+        app.state.screen = Screen::Moduled;
+        app.state.welcome = Some(pilot_proto::Welcome {
+            server_version: "test".into(),
+            hostname: "h".into(),
+            os: "linux".into(),
+            capabilities: vec!["moduled".into()],
+            server_public_key: None,
+        });
+        app.update(Msg::ModuledStatus(moduled_status()));
+        assert!(app.state.moduled.status.is_some());
+        assert_eq!(app.state.moduled.filtered().len(), 1);
+
+        app.update(Msg::Key(Key::Enter));
+        assert!(app
+            .state
+            .moduled
+            .details
+            .as_deref()
+            .unwrap()
+            .contains("alpha"));
+
+        app.update(Msg::Key(Key::Char('s')));
+        assert!(matches!(app.state.modal, Some(Modal::Confirm { .. })));
+        let cmd = app.update(Msg::Key(Key::Char('y')));
+        assert_eq!(cmd, Some(Cmd::ModuledAction("start".into())));
+
+        let cmd = app.update(Msg::ModuledActionDone(ModuledActionResult {
+            action: "start".into(),
+            running: true,
+            output: "ok".into(),
+        }));
+        assert_eq!(cmd, Some(Cmd::ModuledStatus));
+        assert!(app.state.status.contains("systemctl start"));
+    }
+
+    #[test]
+    fn moduled_incapable_server_reports_clear_message() {
+        let mut app = app();
+        app.state.screen = Screen::Moduled;
+        app.state.welcome = Some(pilot_proto::Welcome {
+            server_version: "test".into(),
+            hostname: "h".into(),
+            os: "linux".into(),
+            capabilities: vec!["exec".into()],
+            server_public_key: None,
+        });
+        app.update(Msg::Key(Key::Char('r')));
+        assert!(app.state.status.contains("does not advertise moduled"));
     }
 
     #[test]
