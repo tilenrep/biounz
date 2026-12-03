@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod audit;
 mod cancel;
 mod context;
 mod errors;
@@ -13,6 +14,8 @@ mod services;
 mod sysinfo;
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
@@ -20,8 +23,18 @@ use pilot_proto::config::{config_dir, server_config_path};
 use pilot_proto::transport::boxed;
 use pilot_proto::{handshake_responder, Identity};
 use tokio::net::TcpListener;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::context::{ServerContext, TransportKind};
+
+/// Bound concurrent Noise handshakes. Incomplete handshakes are also bounded by
+/// the 10 s protocol timeout; queued connections wait at most 2 s.
+const MAX_CONCURRENT_HANDSHAKES: usize = 8;
+/// Hard cap on live connections (including idle control/stream sessions).
+const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+const HANDSHAKE_QUEUE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Short backoff after rejected authentication to blunt brute-force attempts.
+const AUTH_FAILURE_BACKOFF: Duration = Duration::from_millis(200);
 
 #[derive(Parser, Debug)]
 #[command(
@@ -112,7 +125,10 @@ async fn run_stdio(config_path: PathBuf) -> Result<()> {
         env!("CARGO_PKG_VERSION")
     );
     let stream = boxed(tokio::io::join(tokio::io::stdin(), tokio::io::stdout()));
-    if let Err(err) = protocol::run(stream, ctx).await {
+    let info = protocol::ConnInfo {
+        client: "ssh/stdio".into(),
+    };
+    if let Err(err) = protocol::run(stream, ctx, info).await {
         log_warn!("stdio connection ended: {err:#}");
         return Err(err);
     }
@@ -133,10 +149,16 @@ async fn run_serve(config_path: PathBuf, listen: Option<String>, once: bool) -> 
     );
 
     let ctx = base.with_transport(TransportKind::Direct);
+    let handshakes = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
+    let connections = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     if once {
         let (socket, peer) = listener.accept().await.context("accept connection")?;
         log_info!("accepted {peer}");
-        handle_direct(socket, ctx).await;
+        let permit = connections
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| anyhow::anyhow!("connection limit reached"))?;
+        handle_direct(socket, ctx, handshakes, permit).await;
         return Ok(());
     }
 
@@ -148,28 +170,51 @@ async fn run_serve(config_path: PathBuf, listen: Option<String>, once: bool) -> 
                 continue;
             }
         };
+        let Ok(permit) = connections.clone().try_acquire_owned() else {
+            log_warn!("connection limit ({MAX_CONCURRENT_CONNECTIONS}) reached; dropping {peer}");
+            drop(socket);
+            continue;
+        };
         log_info!("accepted {peer}");
         let ctx = ctx.clone();
+        let handshakes = handshakes.clone();
         tokio::spawn(async move {
-            handle_direct(socket, ctx).await;
+            handle_direct(socket, ctx, handshakes, permit).await;
         });
     }
 }
 
-async fn handle_direct(socket: tokio::net::TcpStream, ctx: std::sync::Arc<ServerContext>) {
+async fn handle_direct(
+    socket: tokio::net::TcpStream,
+    ctx: Arc<ServerContext>,
+    handshakes: Arc<Semaphore>,
+    _connection_permit: OwnedSemaphorePermit,
+) {
     let peer = socket
         .peer_addr()
         .map(|a| a.to_string())
         .unwrap_or_else(|_| "unknown".into());
+    let permit =
+        match tokio::time::timeout(HANDSHAKE_QUEUE_TIMEOUT, handshakes.acquire_owned()).await {
+            Ok(Ok(permit)) => permit,
+            _ => {
+                log_warn!("handshake queue full; dropping {peer}");
+                return;
+            }
+        };
     let handshake =
         handshake_responder(socket, &ctx.identity, |key| ctx.config.is_authorized(key)).await;
+    drop(permit);
     match handshake {
         Ok(result) => {
             log_info!(
-                "Noise handshake complete with {peer} (client key {})",
-                pilot_proto::identity::fingerprint(&result.remote_static)
+                "Noise handshake complete with {peer} (client key {}, SAS {})",
+                pilot_proto::identity::fingerprint(&result.remote_static),
+                pilot_proto::crypto::sas_from_hash(&result.handshake_hash)
             );
-            if let Err(err) = protocol::run(boxed(result.stream), ctx).await {
+            let client = pilot_proto::identity::fingerprint(&result.remote_static);
+            let info = protocol::ConnInfo { client };
+            if let Err(err) = protocol::run(boxed(result.stream), ctx, info).await {
                 log_warn!("connection from {peer} ended: {err:#}");
             } else {
                 log_info!("connection from {peer} closed");
@@ -177,6 +222,7 @@ async fn handle_direct(socket: tokio::net::TcpStream, ctx: std::sync::Arc<Server
         }
         Err(err) => {
             log_warn!("Noise handshake from {peer} rejected: {err:#}");
+            tokio::time::sleep(AUTH_FAILURE_BACKOFF).await;
         }
     }
 }

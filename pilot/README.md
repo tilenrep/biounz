@@ -22,10 +22,11 @@ information architecture, and known limitations.
 
 - Rust 1.89+ to build (the `pilot/` workspace has its own `Cargo.lock`).
 - Client: a real terminal; OpenSSH client for the SSH transport.
-- Server: Linux is the tested platform. `systemctl` is optional (services show
-  “unsupported” without it); `journalctl` is optional (journal logs); `/proc` is
-  used for processes. The daemon runs as the managed user; root is optional but
-  then it has root's authority.
+- Server: Linux is the tested platform (kernel 5.6+ for the `openat2` file
+  confinement). `systemctl` is optional (services show “unsupported” without
+  it); `journalctl` is optional (journal logs); `/proc` is used for processes.
+  The daemon runs as the managed user; root is optional but then it has root's
+  authority.
 
 ## Build
 
@@ -69,6 +70,7 @@ Put that public key in `~/.config/pilot/server.json` on the server:
     { "public_key": "PASTE_CLIENT_PUBLIC_KEY_HERE", "label": "laptop" }
   ],
   "file_roots": ["/"],
+  "audit_log": "/var/log/pilot/audit.jsonl",
   "features": {
     "exec": true,
     "files": true,
@@ -82,7 +84,9 @@ Put that public key in `~/.config/pilot/server.json` on the server:
 `file_roots` confines every file operation. `"/"` is the convenient default for
 an administrator; narrow it (for example `["/srv", "/var/log"]`) when you can.
 The daemon creates a default config and `server.key` on first run if they are
-missing.
+missing. `audit_log` is optional: when set, one JSON line is appended per request
+(UTC timestamp, client fingerprint, kind, target, outcome, duration) and the
+file is created 0600.
 
 ### 2. Start the server
 
@@ -99,12 +103,24 @@ reachable through your firewall.
 
 ```sh
 pilot profiles add --name prod --direct-host server.example.com --direct-port 7777
-pilot probe prod --yes
+pilot trust prod --yes
 ```
 
-`--yes` trusts and pins the server key after showing its fingerprint. Without a
-pinned key and without `--yes`, `probe`/`run` refuse in non-interactive mode and
-prompt on a TTY. The TUI asks with a blocking fingerprint modal instead.
+`pilot trust` connects, prints the server **fingerprint** and the Noise
+**SAS** (short authentication string, six groups of three digits), and pins the
+key after confirmation. Compare both values with the server log out of band when
+you need to rule out a first-connection MITM. For scripts, use
+`--fingerprint <hex>` to pin only when the hex fingerprint matches, or pin the
+base64 key manually:
+
+```sh
+pilot fingerprint --key ~/.config/pilot/server.key   # prints the public key too
+pilot profiles pin prod '<base64 server public key>'
+```
+
+Without a pinned key, `probe`/`run` refuse in non-interactive mode and prompt on
+a TTY; `--yes` trusts the key. The TUI shows a blocking fingerprint + SAS modal
+instead.
 
 ```sh
 pilot probe prod          # Welcome + SysInfo, then exit
@@ -112,13 +128,8 @@ pilot run prod -- 'uptime && df -h'   # one command, streams output, exits with 
 pilot                     # launch the TUI (select the profile, Enter to connect)
 ```
 
-To pin manually, copy the base64 public key from the server:
-
-```sh
-pilot fingerprint --key ~/.config/pilot/server.key   # prints the public key too
-pilot profiles add --name prod --direct-host server.example.com \
-  --server-key '<base64 server public key>'
-```
+`pilot fingerprint` and `pilot keygen` use the global `--identity PATH` as their
+default key path; `--key`/`--out` still override it.
 
 ## Quick start — SSH
 
@@ -142,7 +153,8 @@ Then, on the client:
 pilot profiles add --name sshbox \
   --ssh-host server.example.com \
   --ssh-user admin \
-  --remote-command '~/.local/bin/pilotd --stdio'
+  --remote-command '~/.local/bin/pilotd --stdio' \
+  --ssh-option -o --ssh-option StrictHostKeyChecking=yes
 
 pilot probe sshbox
 pilot
@@ -154,11 +166,14 @@ pilot
 ssh -T [-p PORT] [-i KEYFILE] [-o ConnectTimeout=10] user@host '~/.local/bin/pilotd --stdio'
 ```
 
-Your `~/.ssh/config`, agent, ProxyJump, `Match` blocks and 2FA all apply. Host
-key verification is whatever OpenSSH is configured to do. **SSH mode does not
-layer Noise inside SSH** — the SSH channel already provides encryption and
-server authentication. The TUI shows the transport and encryption source in the
-status bar.
+Your `~/.ssh/config`, agent, ProxyJump, `Match` blocks and 2FA all apply. Each
+`--ssh-option` value is passed to `ssh` as one argv element (repeat it for
+arguments that take a value), so patterns like `-J jump`, `-F config`, or
+`-o StrictHostKeyChecking=yes` are supported without shell quotes. Host key
+verification is whatever OpenSSH is configured to do. **SSH mode does not layer
+Noise inside SSH** — the SSH channel already provides encryption and server
+authentication. The TUI shows the transport and encryption source in the status
+bar.
 
 ## TUI
 
@@ -198,12 +213,14 @@ Highlights:
   all with confirmation.
 - **Services**: start/stop/restart with confirmation and details.
 - **Logs**: journal unit or file path, follow toggle, filter, clear, save to a
-  local file.
+  local file. Long lines are delivered in 16 KiB chunks rather than truncated.
 - **Settings**: config paths, identity fingerprint, pinned server keys, clear a
   pin.
 
-Profiles and the last screen/profile are persisted in
-`~/.config/pilot/client.json` (0600).
+Profiles, the last screen/profile and `scrollback_lines` are persisted in
+`~/.config/pilot/client.json` (0600). Downloads/uploads are chunked in 4 MiB
+pieces (512 MiB per operation); files above the 8 MiB single-read cap are
+view-only in the editor.
 
 ### Configuration paths
 
@@ -218,7 +235,9 @@ server.key    server X25519 identity (0600)
 ```
 
 Both `pilot` and `pilotd` accept `--config PATH`; key paths can be overridden
-with `pilot --identity PATH` and `pilotd keygen --out PATH`.
+with `pilot --identity PATH` and `pilotd keygen --out PATH`. Client profiles may
+also set `"ssh_options": ["-o", "StrictHostKeyChecking=yes"]` and
+`"scrollback_lines": 5000`.
 
 ## Security notes
 
@@ -229,18 +248,29 @@ with `pilot --identity PATH` and `pilotd keygen --out PATH`.
   client via the server's allowlist. Noise XX gives mutual authentication,
   integrity and forward secrecy. A wrong pinned key aborts before the client
   reveals its static key. An unauthorized client key is rejected by the server.
-- **TOFU** protects later connections, not the first one. Compare fingerprints
-  out of band, or pin manually, if you need to defeat a first-connection MITM.
+- **TOFU/SAS** protects later connections; the SAS lets you verify a first
+  connection out of band. Blindly confirming the values shown by an unknown
+  server only records the presented key, so compare the SAS with the server log
+  (or pin manually) when it matters.
 - **SSH transport** relies on OpenSSH for server authentication and encryption.
-  Keep host key checking strict in your SSH config.
-- File operations reject `..`, absolute paths outside the roots, and symlinks
-  that resolve outside the roots. There is still a check/use race if a local
-  attacker can modify paths inside a root; see `DESIGN.md` limitations.
-- Config and key files are written 0600 (parent directory 0700). Do not commit
+  Use `ssh_options` to enforce your host-key policy, jump hosts and config file.
+- On Linux, file operations are fd-anchored with
+  `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)` and `*at` operations on
+  opened parent fds, so a symlink swapped in after validation cannot escape a
+  root. The non-Linux fallback uses canonicalization and keeps the legacy
+  check/use caveat; see `DESIGN.md` limitations.
+- The optional `audit_log` records one JSON line per request (0600), including
+  the client key fingerprint on direct connections. Server stderr logs
+  connection events and warnings.
+- Direct listeners bound concurrent handshakes (8), live connections (64), and
+  add a 200 ms backoff after rejected authentication. Incomplete handshakes are
+  also cut off by the 10 s timeout. A firewall/VPN is still the outer boundary.
+- Config and key files are written 0600 (parent directory 0700) but are not
+  encrypted at rest; host OS controls are the boundary. Do not commit
   `server.key` or `identity.key`; tests generate keys in temporary directories.
-- No audit log in v0.1. Server stderr logs connection events and warnings.
 - Handshake timeout 10 s; max frame/line 16 MiB; max file read 8 MiB per
-  request; client transfers capped at 512 MiB.
+  request; chunked transfers capped at 512 MiB; scrollback configurable up to
+  100,000 lines.
 
 ## Tests and CI
 
@@ -252,10 +282,12 @@ cargo test --locked --all-targets
 cargo build --locked --release
 ```
 
-The test suite includes protocol framing and Noise tests, server stdio and direct
-transport integration tests (real `pilotd` process, Exec/ExecCancel/files/path
-escapes), TUI state and render smoke tests with `TestBackend`, and real-binary
-smoke tests (`keygen`, `fingerprint`, `profiles`, `pilot run` over Noise).
+The test suite includes protocol framing and Noise/SAS tests, server stdio and
+direct transport integration tests (real `pilotd` process, Exec/ExecCancel/files/
+path escapes, audit lines, a >8 MiB chunked roundtrip, long log lines and a
+bogus-handshake burst), TUI state and render smoke tests with `TestBackend`, and
+real-binary smoke tests (`keygen`, `fingerprint`, `profiles`, `trust`, and
+`pilot run` over Noise).
 `PILOT_TUI_TEST=1 pilot` renders every screen headlessly and exits. CI lives in
 `.github/workflows/pilot.yml` and also checks MSRV 1.89.
 
@@ -270,8 +302,13 @@ smoke tests (`keygen`, `fingerprint`, `profiles`, `pilot run` over Noise).
 - **`server key mismatch`** — the server key changed (reinstall/rotation) or
   someone is intercepting. Remove the pin in Settings (`x`) or edit
   `client.json` only after verifying the new fingerprint out of band.
+- **`the server rejected the direct connection`** — the Noise handshake
+  succeeded but the server refused the client. Add this client's public key to
+  `authorized_clients` in `server.json`, restart `pilotd`, and check that the
+  pinned server key is current. The underlying reset/EOF is preserved in the
+  error chain.
 - **SSH works but the TUI cannot connect** — run the exact `ssh` command from
-  the Connections details pane manually; check that `pilotd --stdio` is on the
-  remote `PATH` and that the remote command is quoted correctly.
+  the Connections details pane manually, including any `ssh_options`; check that
+  `pilotd --stdio` is on the remote `PATH` and quoting is correct.
 - **No journal/service data** — install/enable `journalctl`/`systemctl`, or run
   the daemon with enough privileges to read them.

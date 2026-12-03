@@ -22,6 +22,23 @@ pub struct HandshakeResult<S> {
     pub stream: NoiseStream<S>,
     /// The peer's static X25519 public key.
     pub remote_static: Vec<u8>,
+    /// The Noise handshake hash (`h`) after the final handshake message.
+    pub handshake_hash: Vec<u8>,
+}
+
+/// Derive a short authentication string from the Noise handshake hash.
+///
+/// Six groups of three decimal digits (18 digits) from the first 24 bytes.
+/// Comparing this out of band authenticates the specific handshake, including
+/// its ephemeral keys, and therefore defeats a first-connection MITM.
+pub fn sas_from_hash(hash: &[u8]) -> String {
+    let mut groups = Vec::with_capacity(6);
+    for chunk in hash.chunks(4).take(6) {
+        let mut bytes = [0u8; 4];
+        bytes[..chunk.len()].copy_from_slice(chunk);
+        groups.push(format!("{:03}", u32::from_le_bytes(bytes) % 1000));
+    }
+    groups.join(" ")
 }
 
 /// Client side of the Noise XX handshake.
@@ -36,7 +53,7 @@ pub async fn handshake_initiator<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let (transport, remote_static) = tokio::time::timeout(
+    let (transport, remote_static, handshake_hash) = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
         handshake_initiator_inner(&mut stream, identity, expected_server),
     )
@@ -45,6 +62,7 @@ where
     Ok(HandshakeResult {
         stream: NoiseStream::new(stream, transport),
         remote_static,
+        handshake_hash,
     })
 }
 
@@ -52,7 +70,7 @@ async fn handshake_initiator_inner<S>(
     stream: &mut S,
     identity: &Identity,
     expected_server: Option<&[u8]>,
-) -> Result<(snow::TransportState, Vec<u8>)>
+) -> Result<(snow::TransportState, Vec<u8>, Vec<u8>)>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -96,10 +114,11 @@ where
         .context("write Noise message 3")?;
     write_handshake_msg(stream, &buf[..n]).await?;
 
+    let handshake_hash = handshake.get_handshake_hash().to_vec();
     let transport = handshake
         .into_transport_mode()
         .context("enter Noise transport mode")?;
-    Ok((transport, remote))
+    Ok((transport, remote, handshake_hash))
 }
 
 /// Server side of the Noise XX handshake. `authorize` is called with the
@@ -113,7 +132,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     F: FnOnce(&[u8]) -> bool,
 {
-    let (transport, remote_static) = tokio::time::timeout(
+    let (transport, remote_static, handshake_hash) = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
         handshake_responder_inner(&mut stream, identity, authorize),
     )
@@ -122,6 +141,7 @@ where
     Ok(HandshakeResult {
         stream: NoiseStream::new(stream, transport),
         remote_static,
+        handshake_hash,
     })
 }
 
@@ -129,7 +149,7 @@ async fn handshake_responder_inner<S, F>(
     stream: &mut S,
     identity: &Identity,
     authorize: F,
-) -> Result<(snow::TransportState, Vec<u8>)>
+) -> Result<(snow::TransportState, Vec<u8>, Vec<u8>)>
 where
     S: AsyncRead + AsyncWrite + Unpin,
     F: FnOnce(&[u8]) -> bool,
@@ -171,10 +191,11 @@ where
         );
     }
 
+    let handshake_hash = handshake.get_handshake_hash().to_vec();
     let transport = handshake
         .into_transport_mode()
         .context("enter Noise transport mode")?;
-    Ok((transport, remote))
+    Ok((transport, remote, handshake_hash))
 }
 
 async fn write_handshake_msg<W: AsyncWrite + Unpin>(stream: &mut W, data: &[u8]) -> Result<()> {
@@ -460,6 +481,21 @@ mod tests {
         let mut buf = [0u8; 8];
         let n = client.stream.read(&mut buf).await.unwrap_or(0);
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn sas_is_deterministic_and_hash_dependent() {
+        let a = [1u8; 32];
+        let b = [2u8; 32];
+        let first = sas_from_hash(&a);
+        assert_eq!(first, sas_from_hash(&a));
+        assert_ne!(first, sas_from_hash(&b));
+        let groups: Vec<&str> = first.split(' ').collect();
+        assert_eq!(groups.len(), 6);
+        for group in groups {
+            assert_eq!(group.len(), 3);
+            assert!(group.chars().all(|c| c.is_ascii_digit()));
+        }
     }
 
     #[test]

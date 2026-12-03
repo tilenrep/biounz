@@ -43,13 +43,14 @@ Goals:
 
 Non-goals for v0.1:
 
-- Multi-user RBAC, audit logs, session recording, or a web UI.
+- Multi-user RBAC, session recording, or a web UI.
 - Replacing SSH configuration management, containers or orchestration.
 - A general remote-desktop / file-sync product.
 - Windows server parity. The code compiles on non-Linux targets and returns
   clear “unsupported” errors where `/proc`, `journalctl` or `systemctl` are
   missing, but Linux is the tested platform.
-- Perfect TOCTOU resistance for filesystem confinement (see limitations).
+- A sandbox around Exec. File roots are confined, but an authorized client can
+  still run arbitrary commands as the daemon user.
 
 ---
 
@@ -172,7 +173,8 @@ pilot/
     proto/              # message types, framing, Noise, keys, config, client conn
       src/{lib,message,framing,crypto,identity,config,conn,transport}.rs
     server/             # binary pilotd
-      src/{main,protocol,exec,files,procs,services,logs,sysinfo,cancel,context,errors,logging}.rs
+      src/{main,protocol,exec,files,procs,services,logs,sysinfo,audit,cancel,context,errors,logging}.rs
+      src/files/{linux,legacy}.rs  # fd-anchored ops + canonicalization fallback
     client/             # binary pilot
       src/{main,cli,transport}.rs
       src/tui/{mod,app,view,runtime,session}.rs
@@ -224,17 +226,29 @@ layering would only duplicate work.
   `pilot fingerprint --key ~/.config/pilot/server.key` prints the server key
   fingerprint without a running server.
 
-### 4.3 TOFU flow (direct)
+### 4.3 TOFU flow and SAS (direct)
+
+Noise XX exposes a handshake hash covering both static keys and both ephemeral
+keys. `pilot-proto` derives a **short authentication string (SAS)**: six groups
+of three decimal digits (18 digits) from the first 24 bytes of that hash. Each
+direct connection has its own SAS; the server logs the SAS for that handshake.
 
 1. Profile has no `server_public_key`.
-2. The client connects, performs Noise XX with no pin, learns the responder
-   static key and its SHA-256 fingerprint, then drops the probe connection.
-3. The TUI shows a blocking fingerprint modal. `y` pins the key in
-   `client.json` and reconnects; anything else refuses.
-4. `pilot probe/run --yes` performs the same pin for non-interactive use.
-   Without `--yes`, a terminal prompt is used; without a TTY it refuses.
+2. The client connects, performs Noise XX with no pin, and learns the responder
+   static key, its SHA-256 fingerprint, and the SAS.
+3. The TUI shows a blocking modal with the fingerprint and SAS. `y` pins the key
+   in `client.json` and reconnects; anything else refuses. The CLI has the same
+   flow through `pilot trust <profile>` (`--yes`, or
+   `--fingerprint <hex>` for scripts).
+4. `pilot profiles pin <name> <base64-key>` sets a pin manually when the key was
+   obtained out of band.
 5. On every later connection the pinned key is passed to the handshake. A
    mismatch aborts before the client sends its own static key.
+
+Comparing the SAS **out of band** (read it from the server log, not from the
+same network path) authenticates the specific handshake and defeats a
+first-connection MITM. Blindly accepting the fingerprint/SAS shown by an
+unknown server does not: it only records the key for future connections.
 
 ---
 
@@ -253,6 +267,7 @@ All paths default under `$PILOT_CONFIG_DIR`, else `$XDG_CONFIG_HOME/pilot`, else
     { "public_key": "base64 X25519 public key", "label": "laptop" }
   ],
   "file_roots": ["/srv", "/var/log"],
+  "audit_log": "/var/log/pilot/audit.jsonl",
   "features": {
     "exec": true,
     "files": true,
@@ -266,9 +281,11 @@ All paths default under `$PILOT_CONFIG_DIR`, else `$XDG_CONFIG_HOME/pilot`, else
 `pilotd` creates a default config and `server.key` on first run. An empty
 `authorized_clients` means direct connections are rejected. `identity_path` is
 resolved relative to the config file when omitted. `file_roots` must be absolute
-and are canonicalized at startup; invalid roots are logged and skipped. The
+and are opened once at startup; invalid roots are logged and skipped. The
 default root is `/` because the tool is for administrators — narrow it in
-production.
+production. `audit_log` is optional: when set it is created 0600 and receives
+one JSON line per request (UTC timestamp, client key fingerprint, request kind,
+short target, outcome, duration ms).
 
 ### 5.2 Client (`client.json`)
 
@@ -292,17 +309,25 @@ production.
         "port": 22,
         "user": "admin",
         "identity": "/home/me/.ssh/id_ed25519",
-        "remote_command": "~/.local/bin/pilotd --stdio"
+        "remote_command": "~/.local/bin/pilotd --stdio",
+        "ssh_options": ["-o", "StrictHostKeyChecking=yes", "-J", "jump.example.com"]
       }
     }
   ],
   "last_screen": "dashboard",
-  "last_profile": "prod"
+  "last_profile": "prod",
+  "scrollback_lines": 5000
 }
 ```
 
+`ssh_options` is a list of argv elements appended to the `ssh` command before
+the destination. Each element is passed as one argument (never a shell string),
+so `-o`/`ProxyJump`/`-J`/`-F` are safe to configure; the destination and remote
+command remain separate arguments. `scrollback_lines` controls the shell and log
+retention (100–100000, default 5000).
+
 Profiles are managed by the TUI (Connections screen: `n`, `e`, `d`) and by
-`pilot profiles list|add|remove` for scripts.
+`pilot profiles list|add|remove|pin` for scripts.
 
 ---
 
@@ -325,8 +350,10 @@ handshake message 64 KiB, maximum file read 8 MiB per request, maximum Noise
 record plaintext 32 KiB. A peer that exceeds a limit is disconnected.
 
 Framing is newline-delimited JSON (`proto/src/framing.rs`). `FrameReader`
-enforces the line cap before parsing; `FrameWriter` refuses oversized frames and
-flushes every frame so the Noise record layer sees whole messages.
+enforces the line cap before parsing and tracks how much of the current frame
+has already been scanned, so multi-megabyte frames do not trigger quadratic
+rescans; `FrameWriter` refuses oversized frames and flushes every frame so the
+Noise record layer sees whole messages.
 
 ### 6.2 Handshake
 
@@ -338,8 +365,9 @@ flushes every frame so the Noise record layer sees whole messages.
 3. A version mismatch yields `Err { code: "version_mismatch" }` followed by
    connection close.
 
-On direct TCP the Noise handshake happens **before** `Hello`. On SSH the
-transport handshake is the SSH connection itself.
+On direct TCP the Noise handshake happens **before** `Hello`. After the final
+Noise message both sides can read the handshake hash and derive the SAS
+described in §4.3. On SSH the transport handshake is the SSH connection itself.
 
 ### 6.3 Message table
 
@@ -414,18 +442,32 @@ Per-request authorization:
 - `features.exec` gates Exec (a shell by design: `/bin/sh -c COMMAND`, or
   `cmd /C` on Windows).
 - `features.files` gates listing/read/write/mkdir/rename/delete/stat. Every path
-  is absolutized, `..` components are rejected, and the path is canonicalized
-  (following symlinks) before checking it is inside one of `file_roots`. New
-  destinations canonicalize the nearest existing ancestor, then append the
-  remaining components. Roots themselves cannot be renamed or deleted.
+  is normalized lexically (`..` rejected), matched against the longest
+  configured root, and operated on through that root's directory fd.
+  - **Linux:** each root is opened once at startup and every operation uses
+    `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)` (kernel 5.6+); reads and
+    writes use the returned fd, and mkdir/rename/delete use
+    `mkdirat`/`renameat`/`unlinkat` with opened parent directory fds. Symlinks are resolved only beneath the
+    root, so a symlink swapped in after validation cannot escape it. Atomic
+    non-append writes create the temp file and rename it through the same parent
+    fd. Recursive directory walks use directory fds and `statat` with
+    `AT_SYMLINK_NOFOLLOW`.
+  - **Other platforms:** the canonicalization fallback checks the nearest
+    existing ancestor and appends the remaining components. It rejects `..` and
+    symlink escapes but retains the legacy check/use window.
+  - Roots themselves cannot be renamed or deleted.
 - `features.processes` gates `/proc` listing and `kill` (`TERM`/`KILL`/`INT`,
-  pids > 1 only). `/proc` absence returns `unsupported`.
+  pids > 1 only). `/proc` absence returns `unsupported`. CPU% is computed from
+  utime+stime deltas between consecutive ProcList samples divided by elapsed
+  wall time; RSS uses `sysconf(_SC_PAGE_SIZE)`. The first sample reports 0%.
 - `features.services` gates `systemctl` listing/actions. Missing `systemctl` or
   a non-systemd host returns `unsupported`; action output and exit code are
   returned even on failure so the TUI can show the real error.
-- `features.logs` gates `journalctl` and followed files. File logs are confined
-  to `file_roots`; unit names and paths are validated, child processes run with
-  `LC_ALL=C` and are killed on cancel.
+- `features.logs` gates `journalctl` and followed files. File logs are opened
+  through the same fd-anchored root helper; unit names and paths are validated,
+  child processes run with `LC_ALL=C` and are killed on cancel. Lines are split
+  into 16 KiB `LogLine` chunks rather than truncated, so arbitrarily long lines
+  arrive intact.
 
 Exec specifics: the command runs in a new process group (Unix). Cancel sends
 `SIGTERM` to the group, waits 200 ms, then `SIGKILL`, and reports exit code 130.
@@ -436,7 +478,20 @@ File writes are atomic for non-append writes (temp file in the target directory
 then rename), so a reader never sees a half-written file.
 
 `pilotd serve` logs to stderr with local timestamps; stdout is not used for
-logging because in stdio mode it carries the protocol.
+logging because in stdio mode it carries the protocol. When `audit_log` is set,
+every request (including streams when they finish) appends one JSON line with a
+UTC timestamp, client key fingerprint (or `ssh/stdio` over SSH), request kind,
+short target, outcome code, and duration in milliseconds.
+
+The direct listener is bounded:
+
+- at most 8 concurrent Noise handshakes (queued connections wait at most 2 s,
+  then are dropped);
+- at most 64 live connections (new accepts are dropped while at the cap);
+- rejected authentication sleeps 200 ms before the connection is released.
+
+These are constants in `pilotd`; the 10 s handshake timeout additionally bounds
+incomplete handshakes.
 
 ---
 
@@ -471,7 +526,7 @@ logging because in stdio mode it carries the protocol.
 | 8 | Help | full keybinding reference (also available as a `?` overlay) |
 | 9 | Settings | paths, identity fingerprint, pinned server keys (TOFU), clear pin, about |
 
-Modals: confirmation, text input, error, TOFU fingerprint, profile form. The
+Modals: confirmation, text input, error, TOFU fingerprint + SAS, profile form. The
 command palette (`:`) accepts `connect [name]`, `disconnect`, `refresh`,
 `screen <1-9|name>`, screen names, `help` and `quit`.
 
@@ -518,82 +573,123 @@ Settings: `↑`/`↓` select pin, `x` clear pin.
 ## 9. Testing and CI
 
 - **proto**: envelope JSON shape, framing roundtrip, oversized frame rejection,
-  clean/partial EOF, Noise handshake between two static keys, wrong pinned
-  server key, unauthorized client key, key file permissions, config defaults
-  and roundtrips, remote error typing.
-- **server**: unit tests for path escape (`..`, absolute outside root, symlink
-  escape) and file operations; integration tests spawn the real `pilotd
-  --stdio` binary and drive Ping/SysInfo/Exec (stdout, stderr, exit code),
-  ExecCancel of `sleep 30`, FsWrite/FsRead/FsList, path-escape rejection and
-  `/proc` listing; direct tests spawn `pilotd serve --listen 127.0.0.1:0 --once`,
-  read the bound port from stderr, and verify pinned-key exec, unauthorized
-  client rejection and wrong-pin rejection.
+  clean/partial EOF, large-frame scanning without quadratic rescans, Noise
+  handshake between two static keys (including handshake hash/SAS), wrong pinned
+  server key, unauthorized client key, key file permissions, config defaults and
+  roundtrips (including `ssh_options`, `scrollback_lines`), remote error typing.
+- **server unit tests**: path escape (`..`, absolute outside root), symlink
+  escape and symlink-swap rejection, file operations through the fd-anchored
+  Linux implementation, recursive mkdir/delete, root deletion refusal,
+  `/proc/stat` parsing (including spaces/parentheses in comm), CPU delta math,
+  page-size RSS, and long-line splitting.
+- **server integration**: spawn real `pilotd --stdio` and drive Ping/SysInfo/Exec
+  (stdout, stderr, exit code), ExecCancel of `sleep 30`, FsWrite/FsRead/FsList,
+  path-escape rejection, `/proc` listing, a >8 MiB chunked write/read roundtrip,
+  a 200 KB log line reassembled from `LogLine` chunks, and an audit log
+  containing a request line with mode 0600. Direct tests spawn `pilotd serve
+  --listen 127.0.0.1:0 [--once]`, read the bound port from stderr, and verify
+  pinned-key exec, unauthorized client rejection, wrong-pin rejection, and a
+  24-connection bogus-handshake burst while a valid client is accepted and
+  answered.
 - **client**: App update tests for navigation, modals, profile form, palette,
-  shell history, TOFU and pin clearing; render smoke tests for every screen,
-  modal, the palette/help overlay, populated screens and a tiny terminal;
-  real-binary tests for `--help`, `keygen` (0600), `fingerprint`, `profiles
-  add/list/remove`, headless TUI and a full `pilot run` over an in-process Noise
-  server (stdout and exit code).
+  shell history, TOFU (including SAS), configurable scrollback, and pin
+  clearing; render smoke tests for every screen, modal, the palette/help
+  overlay, populated screens and a tiny terminal; real-binary tests for
+  `--help`, `keygen` (0600 and global `--identity` default), `fingerprint`
+  (including global `--identity`), `profiles add/list/pin/remove`, `trust` with
+  `--fingerprint` against an in-process Noise server, headless TUI, and a full
+  `pilot run` over Noise (stdout and exit code).
 - **CI**: `.github/workflows/pilot.yml` runs in `pilot/`: `cargo fmt --check`,
   `cargo clippy --locked --all-targets -- -D warnings`,
   `cargo test --locked --all-targets`, `cargo build --locked --release`, plus an
   MSRV 1.89 `cargo check --locked --all-targets` job. The existing `moduled`
   workflow is untouched.
 
-All crates use `#![forbid(unsafe_code)]`. No unsafe blocks are needed: signals
-and `statvfs` use the safe `nix` wrappers; process groups use safe std/tokio
-APIs.
+All crates use `#![forbid(unsafe_code)]`. No unsafe blocks are needed: signals,
+`statvfs` and `sysconf` use safe `nix` wrappers; `openat2`/`*at` operations use
+safe `rustix` wrappers; process groups use safe std/tokio APIs.
 
 ---
 
-## 10. Security limitations (v1)
+## 10. Security limitations and explicit design choices (v1)
 
-- **Exec is a shell by design.** Anyone authorized can run anything the daemon
-  user can run. Feature flags are guardrails, not a sandbox.
-- **File-root confinement is not a sandbox.** Canonicalization prevents the
-  obvious `..`/symlink escapes, but a symlink or directory can be swapped
-  between the check and the operation (TOCTOU). A hostile local user who can
-  modify paths inside a root can win races. `openat2`/`RESOLVE_BENEATH` would be
-  the hardening path.
-- **No audit log.** Requests are not recorded. Server stderr logs connection
-  events and warnings only.
-- **SSH mode relies on OpenSSH configuration.** Host-key policy, agent use,
-  ProxyJump, 2FA and sshd hardening are whatever the user configured. `pilot`
-  does not pin in SSH mode; sshd authenticates the server.
-- **TOFU is only as good as the first fingerprint check.** A first-connection
-  MITM that is confirmed by the user defeats it; pin out of band for stronger
-  guarantees.
-- **Two connections per profile.** Control and stream are separate SSH/TCP
-  sessions. This is intentional for responsiveness, but it doubles connection
-  setup and means a server sees two handshakes per connect.
-- **Approximate process metrics.** CPU% is lifetime CPU time / uptime (Linux
-  `USER_HZ` assumed 100); RSS assumes 4 KiB pages. They are for triage, not
-  accounting.
-- **Transfers are capped.** Server read/write 8 MiB per request; client
-  download/upload 512 MiB per operation. Larger files need a future chunked
-  transfer API (the protocol already supports offsets). Files larger than 8 MiB
-  are view-only in the TUI editor, because saving a truncated buffer would
-  destroy data.
-- **Log lines are truncated at 64 KiB**, and the TUI keeps 5,000 lines per
-  view.
-- **Linux-first.** `/proc`, `journalctl` and `systemctl` are detected at
-  runtime; other platforms compile but report unsupported for those features.
-- **Config files are 0600 but not encrypted at rest.** Protect the client host.
-- **No rate limiting or brute-force protection on the direct listener.** The
-  allowlist rejects unknown keys, but the TCP listener is still reachable; put
-  it behind a firewall/VPN if needed. Handshakes are bounded by a 10 s timeout.
+### Fixed in this revision
+
+- **File-root TOCTOU (Linux).** Filesystem operations are now fd-anchored with
+  `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)` plus `mkdirat`/`renameat`/
+  `unlinkat` on opened parent fds. A symlink swapped in after validation no
+  longer escapes the root; tests cover a symlink pointing outside and a late
+  swap. Deletion walks directory fds without following symlinks. The
+  canonicalization implementation remains only as the non-Linux fallback and is
+  documented as such.
+- **Audit log.** Optional `audit_log` in `server.json`; one JSON line per
+  request with UTC timestamp, client key fingerprint (or `ssh/stdio`), request
+  kind, short target, outcome, and duration. Created 0600. Server stderr still
+  carries connection events and warnings.
+- **First-connection MITM / TOFU.** Noise handshakes expose their hash; both
+  sides derive an 18-digit SAS. The TUI modal and `pilot trust <profile>` show
+  fingerprint + SAS, and the server logs the same SAS for that handshake.
+  `pilot profiles pin` allows manual pinning. Comparing the SAS out of band
+  defeats a first-connection MITM; blindly confirming values shown by an unknown
+  server still does not, because it only records whatever key was presented.
+- **Direct-listener abuse.** At most 8 concurrent handshakes, 64 live
+  connections, and a 200 ms backoff after rejected authentication; incomplete
+  handshakes are also bounded by the 10 s timeout. The listener is still a
+  network service — a firewall or VPN remains the right outer boundary.
+- **Approximate process metrics.** CPU% is now a delta between samples (not a
+  lifetime average) and RSS uses `sysconf(_SC_PAGE_SIZE)`; still approximate:
+  `/proc` ticks are sampled, short-lived processes may show 0%, and CPU% can
+  exceed 100 on multi-core hosts.
+- **Chunked transfers.** The client library and TUI download/upload loop in
+  4 MiB chunks using `offset`/`append` and work for files well above 8 MiB, up to
+  a 512 MiB per-operation cap. The text editor remains read-only above the 8 MiB
+  single-read cap so a truncated buffer cannot overwrite the file.
+- **Long log lines.** Server log lines are split into 16 KiB `LogLine` chunks
+  instead of being truncated; the TUI retains each chunk as a log line and
+  applies its scrollback limit. `scrollback_lines` in `client.json` controls
+  shell/log retention (100–100000, default 5000).
+- **SSH options.** Profiles accept `ssh_options: Vec<String>`; each element is
+  passed as one `ssh` argv element, so `-o`, `-J`/ProxyJump, `-F` and
+  `StrictHostKeyChecking` can be configured without shell injection.
+
+### Kept as explicit design choices
+
+- **Exec is a shell by design.** `features.exec` runs `/bin/sh -c COMMAND` (or
+  `cmd /C` on Windows) as the `pilotd` user. That is the permission boundary:
+  authorized clients can do anything that user can do, and a root-run daemon
+  grants root authority. Feature flags, file roots and audit logs are
+  guardrails, not a sandbox; run `pilotd` as an unprivileged managed user when
+  you want an OS-enforced boundary.
+- **SSH trust stays OpenSSH's job.** `ssh_options` lets the owner select host-key
+  policy, jump hosts, config files and agent behavior. `pilot` deliberately does
+  not pin a separate server key or layer Noise inside SSH; sshd authenticates
+  the server and the SSH channel provides confidentiality/integrity. The server
+  identity is whatever OpenSSH verifies (known_hosts, CA, or explicit policy).
+- **Two connections per profile.** Control (requests) and stream (exec/logs) are
+  separate SSH/TCP sessions. This is intentional: a long-running command or log
+  follow can be cancelled without blocking file/process/dashboard requests, and
+  the protocol keeps its simple one-sequential-request-per-connection rule. The
+  cost is two handshakes per connect; the direct listener caps both.
+- **Linux-first.** Linux is the tested platform and the fd-anchored filesystem,
+  `/proc`, `journalctl` and `systemctl` paths are exercised there. Other
+  platforms compile and return clear `unsupported` errors for unavailable
+  capabilities, but are not a supported server target in v1.
+- **Config files at rest.** Client/server config, identity keys and audit logs
+  are written 0600 (directories 0700) but are not encrypted at rest. The host's
+  OS access controls are the boundary; protect the client and server hosts,
+  especially `identity.key` and `server.key`.
+- **Transfer and buffer caps.** Server read/write 8 MiB per request; client
+  download/upload 512 MiB per operation; TUI scrollback configurable up to
+  100,000 lines; each log chunk 16 KiB. These are deliberate memory bounds, not
+  protocol limits that imply truncation.
 
 ---
 
 ## 11. Roadmap
 
-- Explicit TOFU verification command that prints a short authentication string
-  and a QR/known-good fingerprint workflow.
-- Audit log (append-only local file) and optional session recording with clear
-  user consent.
-- `openat2`/`RESOLVE_BENEATH` file operations on Linux, eliminating the TOCTOU
-  caveat.
-- Chunked file transfer with progress in the TUI and resumable downloads.
+- QR/known-good fingerprint exchange and a guided SAS comparison workflow.
+- Optional session recording with clear user consent.
+- Resumable chunked transfers and progress reporting in the TUI.
 - Service/log backends beyond systemd (OpenRC, launchd, Docker) behind the same
   capability strings.
 - Multiple concurrent streams per connection with a stream table, or a

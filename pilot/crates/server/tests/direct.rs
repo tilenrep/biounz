@@ -16,6 +16,7 @@ async fn spawn_direct(
     root: &Path,
     server_identity: &Identity,
     authorized: &[&Identity],
+    once: bool,
 ) -> (Child, SocketAddr) {
     let key_path = root.join("server.key");
     server_identity.save(&key_path, true).unwrap();
@@ -34,13 +35,17 @@ async fn spawn_direct(
     let config_path = root.join("server.json");
     config.save(&config_path).unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_pilotd"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pilotd"));
+    command
         .arg("--config")
         .arg(&config_path)
         .arg("serve")
         .arg("--listen")
-        .arg("127.0.0.1:0")
-        .arg("--once")
+        .arg("127.0.0.1:0");
+    if once {
+        command.arg("--once");
+    }
+    let mut child = command
         .stderr(Stdio::piped())
         .stdout(Stdio::null())
         .spawn()
@@ -91,7 +96,7 @@ async fn direct_noise_exec_with_pinned_server_key() {
     let root = dir.path().canonicalize().unwrap();
     let server = Identity::generate().unwrap();
     let client = Identity::generate().unwrap();
-    let (child, addr) = spawn_direct(&root, &server, &[&client]).await;
+    let (child, addr) = spawn_direct(&root, &server, &[&client], true).await;
 
     let (mut conn, welcome) = connect(addr, &client, Some(server.public_key()))
         .await
@@ -143,7 +148,7 @@ async fn direct_rejects_unauthorized_client_key() {
     let server = Identity::generate().unwrap();
     let allowed = Identity::generate().unwrap();
     let rogue = Identity::generate().unwrap();
-    let (child, addr) = spawn_direct(&root, &server, &[&allowed]).await;
+    let (child, addr) = spawn_direct(&root, &server, &[&allowed], true).await;
 
     // The handshake may complete on the client side, but the server refuses to
     // serve: the first request fails.
@@ -161,7 +166,7 @@ async fn direct_rejects_wrong_server_pin() {
     let server = Identity::generate().unwrap();
     let client = Identity::generate().unwrap();
     let wrong = Identity::generate().unwrap();
-    let (child, addr) = spawn_direct(&root, &server, &[&client]).await;
+    let (child, addr) = spawn_direct(&root, &server, &[&client], true).await;
 
     let err = match connect(addr, &client, Some(wrong.public_key())).await {
         Ok(_) => panic!("wrong pinned key must fail"),
@@ -169,4 +174,51 @@ async fn direct_rejects_wrong_server_pin() {
     };
     assert!(err.to_string().contains("mismatch"));
     stop(child).await;
+}
+
+#[tokio::test]
+async fn rate_limits_bogus_handshakes_and_still_accepts_valid_clients() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let server = Identity::generate().unwrap();
+    let allowed = Identity::generate().unwrap();
+    let rogue = Identity::generate().unwrap();
+    let (_child, addr) = spawn_direct(&root, &server, &[&allowed], false).await;
+    let server_pub = server.public_key().to_vec();
+
+    // Many simultaneous unauthorized handshakes. The handshake semaphore is
+    // small, so these are queued; failed authorization adds a short backoff.
+    let mut tasks = Vec::new();
+    for _ in 0..24 {
+        let rogue = rogue.clone();
+        let server_pub = server_pub.clone();
+        tasks.push(tokio::spawn(async move {
+            let _ = connect(addr, &rogue, Some(&server_pub)).await;
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // A valid client must still get through while the bogus burst is active.
+    let (mut conn, _) = tokio::time::timeout(
+        Duration::from_secs(15),
+        connect(addr, &allowed, Some(server.public_key())),
+    )
+    .await
+    .expect("valid client should not be starved")
+    .expect("valid client should connect");
+    let pong: serde_json::Value =
+        tokio::time::timeout(Duration::from_secs(5), conn.request(Msg::Ping))
+            .await
+            .expect("ping should not hang")
+            .expect("ping");
+    assert_eq!(pong["pong"], true);
+
+    for task in tasks {
+        let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+    }
+    let _ = conn.disconnect().await;
+    // The non-once server is still running; kill it through its handle.
+    let mut child = _child;
+    let _ = child.start_kill();
+    let _ = child.wait().await;
 }

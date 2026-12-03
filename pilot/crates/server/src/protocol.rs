@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use pilot_proto::framing::{FrameReader, FrameWriter};
@@ -9,6 +10,7 @@ use pilot_proto::PROTOCOL_VERSION;
 use tokio::io::WriteHalf;
 use tokio::sync::Mutex;
 
+use crate::audit;
 use crate::cancel::CancelToken;
 use crate::context::ServerContext;
 use crate::errors::{to_err_msg, HandlerError};
@@ -33,9 +35,35 @@ struct ActiveStream {
     token: CancelToken,
 }
 
+/// Identity of the connection for audit lines and logs.
+#[derive(Debug, Clone)]
+pub struct ConnInfo {
+    /// Client key fingerprint on the direct transport, or `ssh/stdio`.
+    pub client: String,
+}
+
+fn audit(
+    ctx: &ServerContext,
+    info: &ConnInfo,
+    request: &str,
+    target: &str,
+    outcome: &str,
+    start: Instant,
+) {
+    if let Some(log) = &ctx.audit {
+        log.record(
+            &info.client,
+            request,
+            &audit::short_target(target),
+            outcome,
+            start.elapsed(),
+        );
+    }
+}
+
 /// Serve one protocol connection: `Hello`/`Welcome`, then sequential requests.
 /// Streaming requests are handled by a task so cancel messages are still read.
-pub async fn run(stream: BoxStream, ctx: Arc<ServerContext>) -> Result<()> {
+pub async fn run(stream: BoxStream, ctx: Arc<ServerContext>, info: ConnInfo) -> Result<()> {
     let (read, write) = tokio::io::split(stream);
     let mut reader = FrameReader::new(read);
     let writer: SharedWriter = Arc::new(Mutex::new(FrameWriter::new(write)));
@@ -118,6 +146,8 @@ pub async fn run(stream: BoxStream, ctx: Arc<ServerContext>) -> Result<()> {
         };
         let id = envelope.id;
         let msg = envelope.msg;
+        let request_start = Instant::now();
+        let (request_kind, request_target) = audit::describe(&msg);
 
         match msg {
             Msg::Disconnect => {
@@ -126,6 +156,14 @@ pub async fn run(stream: BoxStream, ctx: Arc<ServerContext>) -> Result<()> {
                 }
                 let _ =
                     send_frame(&writer, Envelope::new(id, Msg::ok(serde_json::json!({})))).await;
+                audit(
+                    &ctx,
+                    &info,
+                    request_kind,
+                    &request_target,
+                    "ok",
+                    request_start,
+                );
                 break;
             }
             Msg::ExecCancel | Msg::LogsClose => {
@@ -162,6 +200,14 @@ pub async fn run(stream: BoxStream, ctx: Arc<ServerContext>) -> Result<()> {
                         .await;
                     }
                 }
+                audit(
+                    &ctx,
+                    &info,
+                    request_kind,
+                    &request_target,
+                    "ok",
+                    request_start,
+                );
             }
             Msg::Exec { .. } | Msg::LogsOpen { .. } => {
                 if busy.swap(true, Ordering::SeqCst) {
@@ -170,11 +216,31 @@ pub async fn run(stream: BoxStream, ctx: Arc<ServerContext>) -> Result<()> {
                         Envelope::new(id, Msg::err("busy", "another request is in progress")),
                     )
                     .await;
+                    audit(
+                        &ctx,
+                        &info,
+                        request_kind,
+                        &request_target,
+                        "busy",
+                        request_start,
+                    );
                     continue;
                 }
                 if let Err(err) = check_stream_feature(&msg, &ctx) {
                     busy.store(false, Ordering::SeqCst);
+                    let code = match &err {
+                        Msg::Err { code, .. } => code.clone(),
+                        _ => "forbidden".to_string(),
+                    };
                     let _ = send_frame(&writer, Envelope::new(id, err)).await;
+                    audit(
+                        &ctx,
+                        &info,
+                        request_kind,
+                        &request_target,
+                        &code,
+                        request_start,
+                    );
                     continue;
                 }
                 let kind = if matches!(msg, Msg::Exec { .. }) {
@@ -190,6 +256,10 @@ pub async fn run(stream: BoxStream, ctx: Arc<ServerContext>) -> Result<()> {
                 });
 
                 let ctx = ctx.clone();
+                let info = info.clone();
+                let stream_kind = request_kind;
+                let stream_target = request_target.clone();
+                let stream_start = request_start;
                 let writer = writer.clone();
                 let active = active.clone();
                 let busy = busy.clone();
@@ -210,7 +280,7 @@ pub async fn run(stream: BoxStream, ctx: Arc<ServerContext>) -> Result<()> {
                                 target: target.as_deref(),
                                 follow: *follow,
                                 lines: *lines,
-                                roots: &ctx.roots,
+                                roots: &ctx.files,
                                 token,
                                 writer: writer.clone(),
                             })
@@ -226,10 +296,23 @@ pub async fn run(stream: BoxStream, ctx: Arc<ServerContext>) -> Result<()> {
                     busy.store(false, Ordering::SeqCst);
                     match result {
                         Ok(()) => {
+                            audit(&ctx, &info, stream_kind, &stream_target, "ok", stream_start);
                             let _ = send_frame(&writer, Envelope::new(id, Msg::End)).await;
                         }
                         Err(err) => {
                             crate::log_warn!("stream {id} failed: {err:#}");
+                            let code = match &err.downcast_ref::<HandlerError>() {
+                                Some(handler) => handler.code.to_string(),
+                                None => "internal".to_string(),
+                            };
+                            audit(
+                                &ctx,
+                                &info,
+                                stream_kind,
+                                &stream_target,
+                                &code,
+                                stream_start,
+                            );
                             let _ = send_frame(&writer, Envelope::new(id, to_err_msg(&err))).await;
                             let _ = send_frame(&writer, Envelope::new(id, Msg::End)).await;
                         }
@@ -246,6 +329,14 @@ pub async fn run(stream: BoxStream, ctx: Arc<ServerContext>) -> Result<()> {
                         ),
                     )
                     .await;
+                    audit(
+                        &ctx,
+                        &info,
+                        request_kind,
+                        &request_target,
+                        "busy",
+                        request_start,
+                    );
                     continue;
                 }
                 let response = match dispatch(other, &ctx).await {
@@ -255,6 +346,18 @@ pub async fn run(stream: BoxStream, ctx: Arc<ServerContext>) -> Result<()> {
                         to_err_msg(&err)
                     }
                 };
+                let outcome = match &response {
+                    Msg::Err { code, .. } => code.clone(),
+                    _ => "ok".to_string(),
+                };
+                audit(
+                    &ctx,
+                    &info,
+                    request_kind,
+                    &request_target,
+                    &outcome,
+                    request_start,
+                );
                 if send_frame(&writer, Envelope::new(id, response))
                     .await
                     .is_err()
@@ -291,7 +394,7 @@ async fn dispatch(msg: Msg, ctx: &ServerContext) -> Result<Msg> {
         Msg::SysInfo => Ok(Msg::ok(sysinfo::collect(ctx))),
         Msg::FsList { path, show_hidden } => {
             require(ctx.config.features.files, "files")?;
-            Ok(Msg::ok(files::list(&ctx.roots, &path, show_hidden)?))
+            Ok(Msg::ok(files::list(&ctx.files, &path, show_hidden)?))
         }
         Msg::FsRead {
             path,
@@ -299,7 +402,7 @@ async fn dispatch(msg: Msg, ctx: &ServerContext) -> Result<Msg> {
             offset,
         } => {
             require(ctx.config.features.files, "files")?;
-            Ok(Msg::ok(files::read(&ctx.roots, &path, max_bytes, offset)?))
+            Ok(Msg::ok(files::read(&ctx.files, &path, max_bytes, offset)?))
         }
         Msg::FsWrite {
             path,
@@ -308,28 +411,28 @@ async fn dispatch(msg: Msg, ctx: &ServerContext) -> Result<Msg> {
             ..
         } => {
             require(ctx.config.features.files, "files")?;
-            Ok(Msg::ok(files::write(&ctx.roots, &path, &data_b64, append)?))
+            Ok(Msg::ok(files::write(&ctx.files, &path, &data_b64, append)?))
         }
         Msg::FsMkdir { path, recursive } => {
             require(ctx.config.features.files, "files")?;
-            Ok(Msg::ok(files::mkdir(&ctx.roots, &path, recursive)?))
+            Ok(Msg::ok(files::mkdir(&ctx.files, &path, recursive)?))
         }
         Msg::FsRename { from, to } => {
             require(ctx.config.features.files, "files")?;
-            Ok(Msg::ok(files::rename(&ctx.roots, &from, &to)?))
+            Ok(Msg::ok(files::rename(&ctx.files, &from, &to)?))
         }
         Msg::FsDelete { path, recursive } => {
             require(ctx.config.features.files, "files")?;
-            files::delete(&ctx.roots, &path, recursive)?;
+            files::delete(&ctx.files, &path, recursive)?;
             Ok(Msg::ok(serde_json::json!({"deleted": path})))
         }
         Msg::FsStat { path } => {
             require(ctx.config.features.files, "files")?;
-            Ok(Msg::ok(files::stat(&ctx.roots, &path)?))
+            Ok(Msg::ok(files::stat(&ctx.files, &path)?))
         }
         Msg::ProcList => {
             require(ctx.config.features.processes, "processes")?;
-            Ok(Msg::ok(procs::list()?))
+            Ok(Msg::ok(procs::list(&ctx.proc_sampler)?))
         }
         Msg::ProcKill { pid, signal } => {
             require(ctx.config.features.processes, "processes")?;

@@ -34,6 +34,7 @@ enum Internal {
         profile: pilot_proto::config::Profile,
         server_key: String,
         fingerprint: String,
+        sas: String,
     },
 }
 
@@ -494,12 +495,14 @@ impl Runtime {
                 profile,
                 server_key,
                 fingerprint,
+                sas,
                 ..
             } => {
                 let _ = self.ui.send(UiMsg::PinRequired {
                     profile,
                     server_key,
                     fingerprint,
+                    sas,
                 });
             }
             Internal::Connected {
@@ -642,11 +645,16 @@ async fn connect_task(
                 };
                 let server_key = B64.encode(&key);
                 let fingerprint = pilot_proto::identity::fingerprint(&key);
+                let sas = connected
+                    .sas
+                    .clone()
+                    .unwrap_or_else(|| "unavailable".into());
                 let _ = internal.send(Internal::PinRequired {
                     generation,
                     profile,
                     server_key,
                     fingerprint,
+                    sas,
                 });
             }
             Err(err) => {
@@ -762,6 +770,18 @@ async fn upload_file(handle: &SessionHandle, local: &str, remote: &str) -> Resul
             .await?;
         first = false;
         sent += n as u64;
+    }
+    if sent == 0 {
+        // Create an empty remote file rather than leaving the destination
+        // untouched.
+        handle
+            .request(Msg::FsWrite {
+                path: remote.to_string(),
+                data_b64: String::new(),
+                append: false,
+                offset: None,
+            })
+            .await?;
     }
     Ok(sent)
 }

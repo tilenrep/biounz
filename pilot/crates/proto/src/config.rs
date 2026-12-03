@@ -86,6 +86,9 @@ pub struct ServerConfig {
     /// Filesystem roots file operations are confined to.
     #[serde(default = "default_roots")]
     pub file_roots: Vec<PathBuf>,
+    /// Optional append-only JSON-lines audit log. Created 0600.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_log: Option<PathBuf>,
     #[serde(default)]
     pub features: Features,
 }
@@ -105,6 +108,7 @@ impl Default for ServerConfig {
             identity_path: None,
             authorized_clients: Vec::new(),
             file_roots: default_roots(),
+            audit_log: None,
             features: Features::default(),
         }
     }
@@ -223,6 +227,10 @@ pub enum Transport {
         identity: Option<PathBuf>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         remote_command: Option<String>,
+        /// Extra argv elements passed to `ssh` before the destination, for
+        /// example `["-o", "StrictHostKeyChecking=yes"]` or `["-J", "jump"]`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ssh_options: Vec<String>,
     },
     /// Direct TCP with a Noise XX handshake and a pinned server key.
     Direct {
@@ -315,6 +323,9 @@ pub struct ClientConfig {
     pub last_screen: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_profile: Option<String>,
+    /// TUI scrollback limit for shell and logs (clamped to 100..=100_000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrollback_lines: Option<usize>,
 }
 
 impl ClientConfig {
@@ -344,11 +355,31 @@ impl ClientConfig {
                 bail!("duplicate profile name {}", profile.name);
             }
             match &profile.transport {
-                Transport::Ssh { host, .. } | Transport::Direct { host, .. } => {
+                Transport::Ssh {
+                    host, ssh_options, ..
+                } => {
+                    if host.trim().is_empty() {
+                        bail!("profile {} has an empty host", profile.name);
+                    }
+                    for option in ssh_options {
+                        if option.is_empty() {
+                            bail!("profile {} has an empty ssh option", profile.name);
+                        }
+                        if option.contains('\0') {
+                            bail!("profile {} has an ssh option containing NUL", profile.name);
+                        }
+                    }
+                }
+                Transport::Direct { host, .. } => {
                     if host.trim().is_empty() {
                         bail!("profile {} has an empty host", profile.name);
                     }
                 }
+            }
+        }
+        if let Some(limit) = self.scrollback_lines {
+            if !(100..=100_000).contains(&limit) {
+                bail!("scrollback_lines must be between 100 and 100000");
             }
         }
         Ok(())
@@ -475,6 +506,7 @@ mod tests {
                 user: Some("root".into()),
                 identity: None,
                 remote_command: Some("pilotd --stdio".into()),
+                ssh_options: vec!["-o".into(), "StrictHostKeyChecking=yes".into()],
             },
         ));
         config.upsert(Profile::new(
@@ -513,10 +545,57 @@ mod tests {
             user: None,
             identity: None,
             remote_command: None,
+            ssh_options: Vec::new(),
         })
         .unwrap();
         assert!(ssh.contains(r#""type":"ssh""#));
         assert!(!ssh.contains("port"));
+    }
+
+    #[test]
+    fn ssh_options_and_scrollback_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.json");
+        let mut config = ClientConfig {
+            scrollback_lines: Some(1234),
+            ..ClientConfig::default()
+        };
+        config.upsert(Profile::new(
+            "sshbox",
+            Transport::Ssh {
+                host: "host".into(),
+                port: None,
+                user: None,
+                identity: None,
+                remote_command: None,
+                ssh_options: vec![
+                    "-o".into(),
+                    "StrictHostKeyChecking=yes".into(),
+                    "-J".into(),
+                    "jump".into(),
+                ],
+            },
+        ));
+        config.save(&path).unwrap();
+        let loaded = ClientConfig::load(&path).unwrap();
+        assert_eq!(loaded.scrollback_lines, Some(1234));
+        match &loaded.profiles[0].transport {
+            Transport::Ssh { ssh_options, .. } => {
+                assert_eq!(
+                    ssh_options,
+                    &["-o", "StrictHostKeyChecking=yes", "-J", "jump"]
+                );
+            }
+            _ => panic!("expected ssh"),
+        }
+        let mut bad = loaded.clone();
+        bad.scrollback_lines = Some(1);
+        assert!(bad.validate().is_err());
+        if let Transport::Ssh { ssh_options, .. } = &mut bad.profiles[0].transport {
+            ssh_options.push(String::new());
+        }
+        bad.scrollback_lines = None;
+        assert!(bad.validate().is_err());
     }
 
     #[test]

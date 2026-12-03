@@ -10,6 +10,7 @@ pub struct FrameReader<R> {
     inner: R,
     buf: Vec<u8>,
     pos: usize,
+    scanned: usize,
     max_frame: usize,
 }
 
@@ -19,6 +20,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
             inner,
             buf: Vec::with_capacity(8 * 1024),
             pos: 0,
+            scanned: 0,
             max_frame: MAX_FRAME,
         }
     }
@@ -30,6 +32,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
             inner,
             buf: Vec::with_capacity(1024),
             pos: 0,
+            scanned: 0,
             max_frame,
         }
     }
@@ -38,8 +41,9 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
     /// boundary; a partial frame at EOF is an error.
     pub async fn next(&mut self) -> Result<Option<Envelope>> {
         loop {
-            if let Some(nl) = self.buf[self.pos..].iter().position(|b| *b == b'\n') {
-                let end = self.pos + nl;
+            let search_start = self.pos + self.scanned;
+            if let Some(nl) = self.buf[search_start..].iter().position(|b| *b == b'\n') {
+                let end = search_start + nl;
                 let line = &self.buf[self.pos..end];
                 let line_len = line.len();
                 if line_len > self.max_frame {
@@ -48,6 +52,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                 let mut owned = Vec::with_capacity(line_len);
                 owned.extend_from_slice(line);
                 self.pos = end + 1;
+                self.scanned = 0;
                 self.compact();
                 let text = std::str::from_utf8(&owned).context("frame is not valid UTF-8")?;
                 if text.trim().is_empty() {
@@ -69,6 +74,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                 bail!("frame exceeds maximum size of {} bytes", self.max_frame);
             }
 
+            self.scanned = self.buf.len() - self.pos;
             self.compact();
             let mut chunk = [0u8; 8192];
             let n = self.inner.read(&mut chunk).await.context("read frame")?;
@@ -89,6 +95,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         if self.pos == self.buf.len() {
             self.buf.clear();
             self.pos = 0;
+            self.scanned = 0;
         } else if self.pos > 64 * 1024 {
             self.buf.drain(..self.pos);
             self.pos = 0;
@@ -170,6 +177,33 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn reads_multi_megabyte_frame() {
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let payload = "x".repeat(2 * 1024 * 1024);
+        tokio::spawn(async move {
+            let mut writer = FrameWriter::new(a);
+            writer
+                .send(&Envelope::new(
+                    9,
+                    Msg::Ok {
+                        payload: serde_json::json!({ "blob": payload }),
+                    },
+                ))
+                .await
+                .unwrap();
+        });
+        let mut reader = FrameReader::new(b);
+        let env = reader.next().await.unwrap().unwrap();
+        assert_eq!(env.id, 9);
+        match env.msg {
+            Msg::Ok { payload } => {
+                assert_eq!(payload["blob"].as_str().unwrap().len(), 2 * 1024 * 1024);
+            }
+            _ => panic!("expected ok"),
+        }
     }
 
     #[tokio::test]

@@ -52,6 +52,18 @@ fn binary_help_keygen_fingerprint_and_profiles() {
     assert!(fp.contains(':'));
     assert!(fp.contains("public key:"));
 
+    // The global --identity is the default for fingerprint and keygen.
+    let global_fp = run(&["--identity", identity.to_str().unwrap(), "fingerprint"]);
+    assert!(global_fp.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&global_fp.stdout),
+        String::from_utf8_lossy(&fingerprint.stdout)
+    );
+    let second_identity = dir.path().join("second.key");
+    let global_keygen = run(&["--identity", second_identity.to_str().unwrap(), "keygen"]);
+    assert!(global_keygen.status.success(), "{global_keygen:?}");
+    assert!(second_identity.exists());
+
     let key = Identity::load(&identity).unwrap().public_b64();
     let add = run(&[
         "--config",
@@ -66,6 +78,16 @@ fn binary_help_keygen_fingerprint_and_profiles() {
         &key,
     ]);
     assert!(add.status.success(), "{add:?}");
+
+    let pin = run(&[
+        "--config",
+        config.to_str().unwrap(),
+        "profiles",
+        "pin",
+        "box",
+        &key,
+    ]);
+    assert!(pin.status.success(), "{pin:?}");
 
     let list = run(&["--config", config.to_str().unwrap(), "profiles", "list"]);
     assert!(list.status.success());
@@ -198,4 +220,142 @@ async fn cli_run_streams_output_and_exit_code_over_noise() {
     assert_eq!(output.stdout, b"hi");
     server.await.unwrap();
     let _ = root;
+}
+
+#[tokio::test]
+async fn trust_pins_key_after_fingerprint_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let client_identity = Identity::generate().unwrap();
+    let server_identity = Identity::generate().unwrap();
+    let client_key = client_identity.public_key().to_vec();
+    let expected_fingerprint = server_identity.fingerprint_compact();
+    let expected_public_key = server_identity.public_b64();
+    let identity_path = root.join("identity.key");
+    client_identity.save(&identity_path, true).unwrap();
+    let config_path = root.join("client.json");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let config = ClientConfig {
+        profiles: vec![Profile::new(
+            "box",
+            Transport::Direct {
+                host: "127.0.0.1".into(),
+                port: addr.port(),
+                server_public_key: None,
+            },
+        )],
+        ..ClientConfig::default()
+    };
+    config.save(&config_path).unwrap();
+
+    let welcome_key = expected_public_key.clone();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let handshake =
+            pilot_proto::handshake_responder(socket, &server_identity, |key| key == client_key)
+                .await
+                .unwrap();
+        let (mut read, mut write) = tokio::io::split(handshake.stream);
+        let mut reader = pilot_proto::framing::FrameReader::new(&mut read);
+        let hello = reader.next().await.unwrap().unwrap();
+        let mut writer = pilot_proto::framing::FrameWriter::new(&mut write);
+        writer
+            .send(&pilot_proto::message::Envelope::new(
+                hello.id,
+                pilot_proto::message::Msg::Welcome {
+                    server_version: "test".into(),
+                    hostname: "fake".into(),
+                    os: "linux".into(),
+                    capabilities: vec!["sysinfo".into()],
+                    server_public_key: Some(welcome_key),
+                },
+            ))
+            .await
+            .unwrap();
+    });
+
+    let output = tokio::process::Command::new(pilot())
+        .arg("--config")
+        .arg(&config_path)
+        .arg("--identity")
+        .arg(&identity_path)
+        .arg("trust")
+        .arg("box")
+        .arg("--fingerprint")
+        .arg(&expected_fingerprint)
+        .output()
+        .await
+        .expect("run pilot trust");
+    assert!(
+        output.status.success(),
+        "trust failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("fingerprint:"));
+    assert!(stdout.contains("SAS:"));
+    assert!(stdout.contains("pinned"));
+    server.await.unwrap();
+
+    let config = ClientConfig::load(&config_path).unwrap();
+    assert_eq!(
+        config.profiles[0].transport.server_public_key(),
+        Some(expected_public_key.as_str())
+    );
+}
+
+#[tokio::test]
+async fn unauthorized_client_gets_clear_handshake_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let client_identity = Identity::generate().unwrap();
+    let server_identity = Identity::generate().unwrap();
+    let identity_path = root.join("identity.key");
+    client_identity.save(&identity_path, true).unwrap();
+    let config_path = root.join("client.json");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let config = ClientConfig {
+        profiles: vec![Profile::new(
+            "box",
+            Transport::Direct {
+                host: "127.0.0.1".into(),
+                port: addr.port(),
+                server_public_key: Some(server_identity.public_b64()),
+            },
+        )],
+        ..ClientConfig::default()
+    };
+    config.save(&config_path).unwrap();
+
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        // Reject every client key after the XX handshake, then close.
+        let _ = pilot_proto::handshake_responder(socket, &server_identity, |_| false).await;
+    });
+
+    let output = tokio::process::Command::new(pilot())
+        .arg("--config")
+        .arg(&config_path)
+        .arg("--identity")
+        .arg(&identity_path)
+        .arg("probe")
+        .arg("box")
+        .output()
+        .await
+        .expect("run pilot probe");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("server rejected the direct connection"),
+        "stderr was: {stderr}"
+    );
+    assert!(
+        stderr.contains("authorized_clients"),
+        "stderr was: {stderr}"
+    );
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
 }

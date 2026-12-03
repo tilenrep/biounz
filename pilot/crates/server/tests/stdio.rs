@@ -12,6 +12,7 @@ use tokio::process::{Child, Command};
 async fn start_server(root: &Path) -> (Child, Connection<BoxStream>) {
     let config = ServerConfig {
         file_roots: vec![root.to_path_buf()],
+        audit_log: Some(root.join("audit.log")),
         ..ServerConfig::default()
     };
     let config_path = root.join("server.json");
@@ -183,6 +184,122 @@ async fn stdio_ping_sysinfo_exec_files_and_procs() {
         assert!(procs.iter().any(|p| p.pid == std::process::id() as i32));
     }
 
+    conn.disconnect().await.unwrap();
+    stop(child).await;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(root.join("audit.log"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let audit = std::fs::read_to_string(root.join("audit.log")).unwrap();
+    assert!(
+        audit.lines().any(
+            |line| line.contains("\"request\":\"ping\"") && line.contains("\"outcome\":\"ok\"")
+        ),
+        "audit log should contain an ok ping line: {audit}"
+    );
+    assert!(audit
+        .lines()
+        .any(|line| line.contains("\"request\":\"fs_read\"")));
+}
+
+#[tokio::test]
+async fn chunked_transfer_over_eight_mib() {
+    use base64::Engine;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (child, mut conn) = start_server(&root).await;
+
+    let data: Vec<u8> = (0..9 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+    let path = root.join("large.bin").display().to_string();
+    let first = &data[..5 * 1024 * 1024];
+    let second = &data[5 * 1024 * 1024..];
+    conn.call::<serde_json::Value>(Msg::FsWrite {
+        path: path.clone(),
+        data_b64: base64::engine::general_purpose::STANDARD.encode(first),
+        append: false,
+        offset: None,
+    })
+    .await
+    .unwrap();
+    conn.call::<serde_json::Value>(Msg::FsWrite {
+        path: path.clone(),
+        data_b64: base64::engine::general_purpose::STANDARD.encode(second),
+        append: true,
+        offset: Some(first.len() as u64),
+    })
+    .await
+    .unwrap();
+
+    let mut received = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        let read: pilot_proto::message::FsReadResult = conn
+            .call(Msg::FsRead {
+                path: path.clone(),
+                max_bytes: Some(4 * 1024 * 1024),
+                offset: Some(offset),
+            })
+            .await
+            .unwrap();
+        let chunk = base64::engine::general_purpose::STANDARD
+            .decode(&read.data_b64)
+            .unwrap();
+        received.extend_from_slice(&chunk);
+        offset += chunk.len() as u64;
+        assert!(chunk.len() <= 4 * 1024 * 1024);
+        if read.eof {
+            break;
+        }
+    }
+    assert_eq!(received.len(), data.len());
+    assert_eq!(received, data);
+
+    conn.disconnect().await.unwrap();
+    stop(child).await;
+}
+
+#[tokio::test]
+async fn long_log_line_is_split_not_truncated() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let long = vec![b'a'; 200_000];
+    let mut file = long.clone();
+    file.push(b'\n');
+    let path = root.join("long.log");
+    std::fs::write(&path, &file).unwrap();
+    let (child, mut conn) = start_server(&root).await;
+
+    let id = conn
+        .start_stream(Msg::LogsOpen {
+            source: "file".into(),
+            target: Some(path.display().to_string()),
+            follow: false,
+            lines: Some(10),
+        })
+        .await
+        .unwrap();
+    let mut received = String::new();
+    loop {
+        let env = conn.next_frame().await.unwrap().unwrap();
+        if env.id != id {
+            continue;
+        }
+        match env.msg {
+            Msg::LogLine { line } => received.push_str(&line),
+            Msg::End => break,
+            Msg::Err { code, message } => panic!("{code}: {message}"),
+            _ => {}
+        }
+    }
+    assert_eq!(received.len(), 200_000);
+    assert!(received.bytes().all(|b| b == b'a'));
     conn.disconnect().await.unwrap();
     stop(child).await;
 }

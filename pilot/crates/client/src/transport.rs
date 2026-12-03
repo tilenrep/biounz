@@ -17,6 +17,8 @@ pub struct Connected {
     pub welcome: Welcome,
     /// Server static key for the direct transport (None over SSH).
     pub server_key: Option<Vec<u8>>,
+    /// Short authentication string from the Noise handshake hash.
+    pub sas: Option<String>,
 }
 
 /// Open a profile over its configured transport, run `Hello` and return the
@@ -36,6 +38,7 @@ pub async fn open(
             user,
             identity: ssh_identity,
             remote_command,
+            ssh_options,
         } => {
             let mut command = Command::new("ssh");
             command.arg("-T");
@@ -46,6 +49,9 @@ pub async fn open(
                 command.arg("-i").arg(key);
             }
             command.arg("-o").arg("ConnectTimeout=10");
+            for option in ssh_options {
+                command.arg(option);
+            }
             let destination = match user {
                 Some(user) => format!("{user}@{host}"),
                 None => host.clone(),
@@ -93,7 +99,12 @@ pub async fn open(
                 stdin,
                 stdout,
             });
-            finish_hello(stream, version).await
+            finish_hello(
+                stream,
+                version,
+                "SSH transport failed: check the ssh command, remote pilotd path, and OpenSSH authentication",
+            )
+            .await
         }
         Transport::Direct {
             host,
@@ -118,24 +129,32 @@ pub async fn open(
             socket.set_nodelay(true).ok();
             let handshake = handshake_initiator(socket, identity, expected.as_deref()).await?;
             let server_key = handshake.remote_static.clone();
+            let sas = pilot_proto::crypto::sas_from_hash(&handshake.handshake_hash);
             let stream: BoxStream = boxed(handshake.stream);
-            let mut connected = finish_hello(stream, version).await?;
+            let mut connected = finish_hello(
+                stream,
+                version,
+                "the server rejected the direct connection: check that this client key is authorized in server.json (authorized_clients) and that the pinned server key is correct",
+            )
+            .await?;
             connected.server_key = Some(server_key);
+            connected.sas = Some(sas);
             Ok(connected)
         }
     }
 }
 
-async fn finish_hello(stream: BoxStream, version: &str) -> Result<Connected> {
+async fn finish_hello(stream: BoxStream, version: &str, hint: &str) -> Result<Connected> {
     let mut conn = Connection::new(stream);
     let welcome = tokio::time::timeout(HANDSHAKE_TIMEOUT, conn.hello(version))
         .await
         .context("timed out waiting for Welcome")?
-        .context("protocol handshake failed")?;
+        .with_context(|| hint.to_string())?;
     Ok(Connected {
         conn,
         welcome,
         server_key: None,
+        sas: None,
     })
 }
 

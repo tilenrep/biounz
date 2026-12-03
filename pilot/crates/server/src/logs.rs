@@ -8,10 +8,11 @@ use tokio::process::Command;
 
 use crate::cancel::CancelToken;
 use crate::errors::HandlerError;
-use crate::files::FileGuard;
+use crate::files::FileRoots;
 use crate::protocol::{send_frame, SharedWriter};
 
-const MAX_LINE: usize = 64 * 1024;
+const MAX_PENDING: usize = 64 * 1024;
+const LOG_CHUNK: usize = 16 * 1024;
 
 /// Stream log lines from journald or a followed file until cancelled.
 pub struct LogsRequest<'a> {
@@ -20,7 +21,7 @@ pub struct LogsRequest<'a> {
     pub target: Option<&'a str>,
     pub follow: bool,
     pub lines: Option<u32>,
-    pub roots: &'a [PathBuf],
+    pub roots: &'a FileRoots,
     pub token: CancelToken,
     pub writer: SharedWriter,
 }
@@ -43,11 +44,10 @@ pub async fn run(request: LogsRequest<'_>) -> Result<()> {
             let target = request
                 .target
                 .ok_or_else(|| HandlerError::invalid("file logs require a target path"))?;
-            let guard = FileGuard::new(request.roots);
-            let path = guard.resolve_existing(target)?;
             file(
                 request.id,
-                &path,
+                request.roots,
+                target,
                 request.follow,
                 lines,
                 request.token,
@@ -134,18 +134,15 @@ async fn journal(
 
 async fn file(
     id: u64,
-    path: &std::path::Path,
+    roots: &FileRoots,
+    target: &str,
     follow: bool,
     lines: u32,
     token: CancelToken,
     writer: SharedWriter,
 ) -> Result<()> {
-    let metadata = std::fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
-    if !metadata.is_file() {
-        return Err(
-            HandlerError::invalid(format!("{} is not a regular file", path.display())).into(),
-        );
-    }
+    let mut std_file = roots.open_read(target)?;
+    let metadata = std_file.metadata()?;
     let len = metadata.len();
     // Read up to the last 1 MiB to find the tail without loading huge files.
     let window = len.min(1024 * 1024);
@@ -153,10 +150,8 @@ async fn file(
     let mut initial = vec![0u8; window as usize];
     {
         use std::io::{Read, Seek, SeekFrom};
-        let mut file =
-            std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
-        file.seek(SeekFrom::Start(start))?;
-        file.read_exact(&mut initial)?;
+        std_file.seek(SeekFrom::Start(start))?;
+        std_file.read_exact(&mut initial)?;
     }
     let text = String::from_utf8_lossy(&initial);
     let mut tail: Vec<&str> = text.split('\n').collect();
@@ -172,9 +167,7 @@ async fn file(
         return Ok(());
     }
 
-    let mut file = tokio::fs::File::open(path)
-        .await
-        .with_context(|| format!("open {} for follow", path.display()))?;
+    let mut file = tokio::fs::File::from_std(std_file);
     let mut position = len;
     tokio::io::AsyncSeekExt::seek(&mut file, std::io::SeekFrom::Start(position))
         .await
@@ -186,14 +179,24 @@ async fn file(
         tokio::select! {
             _ = token.cancelled() => break,
             _ = tokio::time::sleep(Duration::from_millis(250)) => {
-                let metadata = match tokio::fs::metadata(path).await {
+                let metadata = match tokio::fs::metadata(target).await {
                     Ok(m) => m,
                     Err(_) => break,
                 };
                 if metadata.len() < position {
-                    // Truncated or rotated: restart from the beginning.
-                    position = 0;
-                    let _ = tokio::io::AsyncSeekExt::seek(&mut file, std::io::SeekFrom::Start(0)).await;
+                    // Truncated or rotated: reopen through the anchored root.
+                    match roots.open_read(target) {
+                        Ok(reopened) => {
+                            file = tokio::fs::File::from_std(reopened);
+                            position = 0;
+                            let _ = tokio::io::AsyncSeekExt::seek(
+                                &mut file,
+                                std::io::SeekFrom::Start(0),
+                            )
+                            .await;
+                        }
+                        Err(_) => break,
+                    }
                 }
                 let n = file.read(&mut buf).await.context("read log append")?;
                 if n == 0 {
@@ -205,8 +208,8 @@ async fn file(
                     let line: Vec<u8> = pending.drain(..=idx).collect();
                     send_line(&writer, id, &String::from_utf8_lossy(&line)).await?;
                 }
-                if pending.len() > MAX_LINE {
-                    let line = std::mem::take(&mut pending);
+                if pending.len() > MAX_PENDING {
+                    let line: Vec<u8> = pending.drain(..MAX_PENDING).collect();
                     send_line(&writer, id, &String::from_utf8_lossy(&line)).await?;
                 }
             }
@@ -217,16 +220,37 @@ async fn file(
 
 async fn send_line(writer: &SharedWriter, id: u64, line: &str) -> Result<()> {
     let line = line.trim_end_matches(['\r', '\n']);
-    let line = if line.len() > MAX_LINE {
-        let mut end = MAX_LINE;
-        while !line.is_char_boundary(end) {
+    if line.len() <= LOG_CHUNK {
+        return send_frame(
+            writer,
+            Envelope::new(
+                id,
+                Msg::LogLine {
+                    line: line.to_string(),
+                },
+            ),
+        )
+        .await;
+    }
+    let mut start = 0;
+    while start < line.len() {
+        let mut end = (start + LOG_CHUNK).min(line.len());
+        while end < line.len() && !line.is_char_boundary(end) {
             end -= 1;
         }
-        format!("{} [truncated]", &line[..end])
-    } else {
-        line.to_string()
-    };
-    send_frame(writer, Envelope::new(id, Msg::LogLine { line })).await
+        send_frame(
+            writer,
+            Envelope::new(
+                id,
+                Msg::LogLine {
+                    line: line[start..end].to_string(),
+                },
+            ),
+        )
+        .await?;
+        start = end;
+    }
+    Ok(())
 }
 
 fn find_in_path(program: &str) -> Option<PathBuf> {

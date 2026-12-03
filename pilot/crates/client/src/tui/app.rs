@@ -143,7 +143,7 @@ pub struct ShellLine {
     pub kind: OutputKind,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellState {
     pub lines: Vec<ShellLine>,
     pub input: String,
@@ -153,6 +153,24 @@ pub struct ShellState {
     pub scroll: usize,
     pub out_buf: String,
     pub err_buf: String,
+    /// Maximum retained scrollback lines (configured via client.json).
+    pub limit: usize,
+}
+
+impl Default for ShellState {
+    fn default() -> Self {
+        Self {
+            lines: Vec::new(),
+            input: String::new(),
+            history: Vec::new(),
+            history_index: None,
+            running: false,
+            scroll: 0,
+            out_buf: String::new(),
+            err_buf: String::new(),
+            limit: 5000,
+        }
+    }
 }
 
 impl ShellState {
@@ -195,7 +213,7 @@ impl ShellState {
     }
 
     fn trim(&mut self) {
-        let max = 5000;
+        let max = self.limit.max(1);
         if self.lines.len() > max {
             self.lines.drain(..self.lines.len() - max);
         }
@@ -586,6 +604,8 @@ pub struct LogsState {
     pub active: bool,
     pub scroll: usize,
     pub message: String,
+    /// Maximum retained log lines (configured via client.json).
+    pub limit: usize,
 }
 
 impl Default for LogsState {
@@ -599,6 +619,7 @@ impl Default for LogsState {
             active: false,
             scroll: 0,
             message: String::new(),
+            limit: 5000,
         }
     }
 }
@@ -614,7 +635,7 @@ impl LogsState {
 
     pub fn push(&mut self, line: String) {
         self.lines.push(line);
-        let max = 5000;
+        let max = self.limit.max(1);
         if self.lines.len() > max {
             self.lines.drain(..self.lines.len() - max);
         }
@@ -686,6 +707,7 @@ pub struct ProfileForm {
     pub user: String,
     pub ssh_identity: String,
     pub remote_command: String,
+    pub ssh_options: String,
     pub server_key: String,
     pub focus: usize,
     pub error: String,
@@ -703,6 +725,7 @@ impl ProfileForm {
             user: String::new(),
             ssh_identity: String::new(),
             remote_command: "pilotd --stdio".into(),
+            ssh_options: String::new(),
             server_key: String::new(),
             focus: 0,
             error: String::new(),
@@ -723,6 +746,7 @@ impl ProfileForm {
                 user,
                 identity,
                 remote_command,
+                ssh_options,
             } => {
                 form.transport = FormTransport::Ssh;
                 form.host = host.clone();
@@ -735,6 +759,7 @@ impl ProfileForm {
                 form.remote_command = remote_command
                     .clone()
                     .unwrap_or_else(|| "pilotd --stdio".into());
+                form.ssh_options = ssh_options.join(" ");
             }
             Transport::Direct {
                 host,
@@ -752,8 +777,8 @@ impl ProfileForm {
 
     pub fn visible_fields(&self) -> Vec<usize> {
         match self.transport {
-            FormTransport::Ssh => vec![0, 1, 2, 3, 4, 5, 6],
-            FormTransport::Direct => vec![0, 1, 2, 3, 7],
+            FormTransport::Ssh => vec![0, 1, 2, 3, 4, 5, 6, 7],
+            FormTransport::Direct => vec![0, 1, 2, 3, 8],
         }
     }
 
@@ -766,7 +791,8 @@ impl ProfileForm {
             4 => "ssh user",
             5 => "ssh identity",
             6 => "remote command",
-            7 => "server public key",
+            7 => "ssh options",
+            8 => "server public key",
             _ => "",
         }
     }
@@ -780,6 +806,7 @@ impl ProfileForm {
             4 => &mut self.user,
             5 => &mut self.ssh_identity,
             6 => &mut self.remote_command,
+            7 => &mut self.ssh_options,
             _ => &mut self.server_key,
         }
     }
@@ -847,6 +874,11 @@ impl ProfileForm {
                         } else {
                             Some(self.remote_command.trim().to_string())
                         },
+                        ssh_options: self
+                            .ssh_options
+                            .split_whitespace()
+                            .map(|s| s.to_string())
+                            .collect(),
                     },
                 ))
             }
@@ -899,6 +931,7 @@ pub enum Modal {
         profile: Profile,
         server_key: String,
         fingerprint: String,
+        sas: String,
     },
     ProfileForm(ProfileForm),
 }
@@ -1032,6 +1065,7 @@ pub enum Msg {
         profile: Profile,
         server_key: String,
         fingerprint: String,
+        sas: String,
     },
     ProfilesChanged(Vec<Profile>),
     SysInfo(SysInfo),
@@ -1183,6 +1217,13 @@ impl State {
         self.status = status.into();
     }
 
+    /// Apply the client.json `scrollback_lines` option (clamped for sanity).
+    pub fn set_scrollback(&mut self, limit: usize) {
+        let limit = limit.clamp(100, 100_000);
+        self.shell.limit = limit;
+        self.logs.limit = limit;
+    }
+
     pub fn goto_screen(&mut self, screen: Screen) -> Option<Cmd> {
         if self.screen == screen {
             return None;
@@ -1269,11 +1310,13 @@ impl App {
                 profile,
                 server_key,
                 fingerprint,
+                sas,
             } => {
                 self.state.modal = Some(Modal::Tofu {
                     profile,
                     server_key,
                     fingerprint,
+                    sas,
                 });
                 self.state
                     .set_status("confirm the server key fingerprint to continue");
@@ -1652,6 +1695,7 @@ impl App {
                 profile,
                 server_key,
                 fingerprint,
+                sas,
             } => match key {
                 Key::Char('y') | Key::Char('Y') | Key::Enter => {
                     self.state.set_status(format!("trusted {fingerprint}"));
@@ -1673,6 +1717,7 @@ impl App {
                         profile,
                         server_key,
                         fingerprint,
+                        sas,
                     });
                     None
                 }
@@ -2803,6 +2848,7 @@ mod tests {
             profile: profile("a"),
             server_key: "AAAA".into(),
             fingerprint: "AA:BB".into(),
+            sas: "001 002 003 004 005 006".into(),
         });
         assert!(matches!(app.state.modal, Some(Modal::Tofu { .. })));
         let cmd = app.update(Msg::Key(Key::Char('y')));
@@ -2858,6 +2904,29 @@ mod tests {
         let text = hex_dump(b"hi", 16);
         assert!(text.contains("68 69"));
         assert!(text.contains("|hi|"));
+    }
+
+    #[test]
+    fn scrollback_limit_is_configurable() {
+        let mut shell = ShellState {
+            limit: 3,
+            ..ShellState::default()
+        };
+        for i in 0..10 {
+            shell.push_output("stdout", &format!("line {i}\n"));
+        }
+        assert_eq!(shell.lines.len(), 3);
+        assert_eq!(shell.lines[2].text, "line 9");
+
+        let mut logs = LogsState {
+            limit: 2,
+            ..LogsState::default()
+        };
+        for i in 0..5 {
+            logs.push(format!("log {i}"));
+        }
+        assert_eq!(logs.lines.len(), 2);
+        assert_eq!(logs.lines[1], "log 4");
     }
 
     #[test]

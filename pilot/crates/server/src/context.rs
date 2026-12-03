@@ -5,7 +5,9 @@ use anyhow::{Context, Result};
 use pilot_proto::config::ServerConfig;
 use pilot_proto::{identity, Identity};
 
-use crate::log_warn;
+use crate::audit::AuditLog;
+use crate::files::FileRoots;
+use crate::procs::ProcSampler;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportKind {
@@ -22,22 +24,36 @@ pub struct ServerContext {
     pub identity: Identity,
     /// Canonicalized file roots. Unusable roots are logged and skipped.
     pub roots: Vec<PathBuf>,
+    /// fd-anchored filesystem operations (Linux) or canonicalization fallback.
+    pub files: Arc<FileRoots>,
+    /// Optional append-only request audit log.
+    pub audit: Option<Arc<AuditLog>>,
+    /// CPU delta sampler shared by ProcList requests.
+    pub proc_sampler: Arc<std::sync::Mutex<ProcSampler>>,
     pub transport: TransportKind,
 }
 
 impl ServerContext {
     pub fn new(config: ServerConfig, identity: Identity) -> Arc<Self> {
-        let mut roots = Vec::new();
-        for root in &config.file_roots {
-            match root.canonicalize() {
-                Ok(canonical) => roots.push(canonical),
-                Err(err) => log_warn!("ignoring file root {}: {err}", root.display()),
-            }
-        }
+        let files = Arc::new(FileRoots::open(&config.file_roots));
+        let roots = files.paths();
+        let audit = config
+            .audit_log
+            .as_ref()
+            .and_then(|path| match AuditLog::open(path) {
+                Ok(log) => Some(Arc::new(log)),
+                Err(err) => {
+                    crate::log_warn!("cannot open audit log {}: {err}", path.display());
+                    None
+                }
+            });
         Arc::new(Self {
             config,
             identity,
             roots,
+            files,
+            audit,
+            proc_sampler: Arc::new(std::sync::Mutex::new(ProcSampler::new())),
             transport: TransportKind::Stdio,
         })
     }
@@ -47,6 +63,9 @@ impl ServerContext {
             config: self.config.clone(),
             identity: self.identity.clone(),
             roots: self.roots.clone(),
+            files: self.files.clone(),
+            audit: self.audit.clone(),
+            proc_sampler: self.proc_sampler.clone(),
             transport,
         })
     }

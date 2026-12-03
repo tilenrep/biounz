@@ -290,6 +290,7 @@ fn draw_connections(state: &State, frame: &mut Frame, area: Rect) {
                 user,
                 identity,
                 remote_command,
+                ssh_options,
                 ..
             } => {
                 lines.push(Line::from(format!(
@@ -313,6 +314,9 @@ fn draw_connections(state: &State, frame: &mut Frame, area: Rect) {
                         .clone()
                         .unwrap_or_else(|| "pilotd --stdio".into())
                 )));
+                if !ssh_options.is_empty() {
+                    lines.push(Line::from(format!("ssh opts   {}", ssh_options.join(" "))));
+                }
             }
             pilot_proto::config::Transport::Direct {
                 server_public_key, ..
@@ -1204,6 +1208,7 @@ fn draw_modal(modal: &Modal, frame: &mut Frame, area: Rect) {
         Modal::Tofu {
             profile,
             fingerprint,
+            sas,
             ..
         } => {
             let popup = centered_rect(76, 42, area);
@@ -1228,9 +1233,18 @@ fn draw_modal(modal: &Modal, frame: &mut Frame, area: Rect) {
                         .add_modifier(Modifier::BOLD),
                 )),
                 Line::from(""),
-                Line::from("Compare this fingerprint with the server operator"),
-                Line::from("(`pilotd --help` shows the key path; the fingerprint is"),
-                Line::from("printed by `pilotd serve` and `pilot fingerprint`)."),
+                Line::from(vec![
+                    Span::styled("SAS: ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        sas.clone(),
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+                Line::from(""),
+                Line::from("Compare the fingerprint and SAS with the server operator"),
+                Line::from("(the server logs the same SAS for this handshake)."),
                 Line::from("A mismatch means a man-in-the-middle: press n."),
                 Line::from(""),
                 Line::from(Span::styled(
@@ -1461,6 +1475,7 @@ mod tests {
                 ),
                 server_key: "AAAA".into(),
                 fingerprint: "AA:BB".into(),
+                sas: "001 002 003 004 005 006".into(),
             },
             Modal::ProfileForm(ProfileForm::new()),
         ] {

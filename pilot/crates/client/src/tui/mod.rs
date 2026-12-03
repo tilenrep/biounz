@@ -70,6 +70,8 @@ pub async fn run(
         config.last_profile.as_deref(),
     );
     let mut app = App::new(state);
+    app.state
+        .set_scrollback(config.scrollback_lines.unwrap_or(5000));
     let cmd_tx = runtime::start(config_path, config, identity, ui_tx.clone());
 
     let mut tick = tokio::time::interval(Duration::from_millis(500));

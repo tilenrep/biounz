@@ -6,7 +6,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use clap::{Parser, Subcommand};
 use pilot_proto::config::{client_config_path, config_dir, ClientConfig, Profile, Transport};
-use pilot_proto::identity::{decode_public_key, default_client_key_path};
+use pilot_proto::identity::{decode_public_key, default_client_key_path, normalize_fingerprint};
 use pilot_proto::message::{Msg, SysInfo};
 use pilot_proto::Identity;
 use pilot_proto::DEFAULT_DIRECT_PORT;
@@ -60,6 +60,16 @@ pub enum Command {
         #[arg(long, value_name = "PATH")]
         key: Option<PathBuf>,
     },
+    /// Connect, print the server fingerprint and Noise SAS, then pin the key.
+    Trust {
+        profile: String,
+        /// Pin without an interactive prompt.
+        #[arg(long)]
+        yes: bool,
+        /// Pin only if the server fingerprint (hex) matches this value.
+        #[arg(long, value_name = "HEX")]
+        fingerprint: Option<String>,
+    },
     /// Minimal non-interactive profile management.
     Profiles {
         #[command(subcommand)]
@@ -75,6 +85,8 @@ pub enum ProfilesCommand {
     Add(AddProfileArgs),
     /// Remove a profile by name.
     Remove { name: String },
+    /// Set or replace a profile's pinned server public key (base64).
+    Pin { name: String, key: String },
 }
 
 #[derive(clap::Args, Debug)]
@@ -91,6 +103,10 @@ pub struct AddProfileArgs {
     pub ssh_identity: Option<PathBuf>,
     #[arg(long, value_name = "COMMAND")]
     pub remote_command: Option<String>,
+    /// Extra ssh argv element; repeat for each argument (e.g. `-o` then
+    /// `StrictHostKeyChecking=yes`, or `-J` then `jump`).
+    #[arg(long = "ssh-option", value_name = "ARG", allow_hyphen_values = true)]
+    pub ssh_options: Vec<String>,
     #[arg(long, value_name = "HOST")]
     pub direct_host: Option<String>,
     #[arg(long, value_name = "PORT", default_value_t = DEFAULT_DIRECT_PORT)]
@@ -178,6 +194,7 @@ pub fn profiles(config_path: &Path, command: ProfilesCommand) -> Result<()> {
                     user: args.ssh_user,
                     identity: args.ssh_identity,
                     remote_command: args.remote_command,
+                    ssh_options: args.ssh_options,
                 }
             } else {
                 if let Some(key) = &args.server_key {
@@ -200,7 +217,91 @@ pub fn profiles(config_path: &Path, command: ProfilesCommand) -> Result<()> {
             config.save(config_path)?;
             println!("removed profile {name}");
         }
+        ProfilesCommand::Pin { name, key } => {
+            let raw = decode_public_key(&key).context("--key must be base64 X25519")?;
+            let profile = config
+                .find_mut(&name)
+                .with_context(|| format!("no profile named {name}"))?;
+            if !matches!(profile.transport, Transport::Direct { .. }) {
+                bail!("profile {name} uses ssh and has no pinned server key");
+            }
+            profile.transport.set_server_public_key(Some(key));
+            config.save(config_path)?;
+            println!(
+                "pinned {} for profile {name}",
+                pilot_proto::identity::fingerprint(&raw)
+            );
+        }
     }
+    Ok(())
+}
+
+/// TOFU trust flow: connect once, show the server fingerprint and the Noise
+/// SAS for that handshake, then pin the key after confirmation.
+pub async fn trust(
+    config_path: &Path,
+    profile_name: &str,
+    identity: &Identity,
+    yes: bool,
+    expected_fingerprint: Option<&str>,
+) -> Result<()> {
+    let mut config = ClientConfig::load(config_path)?;
+    let mut profile = config
+        .find(profile_name)
+        .with_context(|| format!("no profile named {profile_name}"))?
+        .clone();
+    if !matches!(profile.transport, Transport::Direct { .. }) {
+        bail!("trust is only meaningful for direct Noise profiles");
+    }
+    // Deliberately ignore any existing pin so this command can re-verify or
+    // replace it after an out-of-band check.
+    profile.transport.set_server_public_key(None);
+    let mut connected = transport::open(&profile, identity, None, true).await?;
+    let key = connected
+        .server_key
+        .clone()
+        .context("server did not present a static key")?;
+    let fingerprint = pilot_proto::identity::fingerprint(&key);
+    let sas = connected
+        .sas
+        .clone()
+        .unwrap_or_else(|| "unavailable".into());
+    println!("profile:  {profile_name}");
+    println!("server:   {}", profile.transport.target());
+    println!("fingerprint: {fingerprint}");
+    println!("SAS:      {sas}");
+    println!("(compare both values with the server operator out of band)");
+
+    let trusted = if let Some(expected) = expected_fingerprint {
+        if normalize_fingerprint(expected) != normalize_fingerprint(&fingerprint) {
+            bail!("fingerprint mismatch: server presented {fingerprint}");
+        }
+        true
+    } else if yes {
+        true
+    } else if std::io::stdin().is_terminal() {
+        eprint!("pin this server key? [y/N] ");
+        use std::io::Write;
+        let _ = std::io::stderr().flush();
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+    } else {
+        false
+    };
+    if !trusted {
+        let _ = connected.conn.disconnect().await;
+        bail!("server key was not pinned");
+    }
+
+    let encoded = B64.encode(&key);
+    let stored = config
+        .find_mut(profile_name)
+        .with_context(|| format!("profile {profile_name} disappeared"))?;
+    stored.transport.set_server_public_key(Some(encoded));
+    config.save(config_path)?;
+    connected.conn.disconnect().await.ok();
+    println!("pinned profile {profile_name}");
     Ok(())
 }
 

@@ -23,9 +23,30 @@ fn main() -> Result<()> {
             let runtime = runtime()?;
             runtime.block_on(tui::run(config_path, config, identity, fingerprint))
         }
-        Some(Command::Keygen { out, force }) => cli::keygen(out, force),
-        Some(Command::Fingerprint { key }) => cli::fingerprint(key),
+        Some(Command::Keygen { out, force }) => {
+            let out = out.unwrap_or(identity_path);
+            cli::keygen(Some(out), force)
+        }
+        Some(Command::Fingerprint { key }) => {
+            let key = key.unwrap_or(identity_path);
+            cli::fingerprint(Some(key))
+        }
         Some(Command::Profiles { command }) => cli::profiles(&config_path, command),
+        Some(Command::Trust {
+            profile,
+            yes,
+            fingerprint,
+        }) => {
+            let identity = cli::load_identity(&identity_path)?;
+            let runtime = runtime()?;
+            runtime.block_on(cli::trust(
+                &config_path,
+                &profile,
+                &identity,
+                yes,
+                fingerprint.as_deref(),
+            ))
+        }
         Some(Command::Probe { profile, yes }) => {
             let identity = cli::load_identity(&identity_path)?;
             let runtime = runtime()?;
