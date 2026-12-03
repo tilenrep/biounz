@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -179,6 +181,11 @@ impl Schedule {
         }
     }
 
+    /// The next occurrence to save, using now itself when the schedule has no next one.
+    fn next_at(&self, now: DateTime<Utc>) -> Result<i64> {
+        Ok(self.next_after(now)?.unwrap_or_else(|| now.timestamp()))
+    }
+
     pub fn matches_timestamp(&self, at: i64) -> Result<bool> {
         match self {
             Self::Now => Ok(true),
@@ -217,7 +224,7 @@ fn valid_cron_value(value: &str) -> bool {
 impl Module {
     pub fn parse(source: String, language: Language, now: DateTime<Utc>) -> Result<Self> {
         let schedule = Schedule::parse(&source, language)?;
-        let first_at = schedule.next_after(now)?.unwrap_or_else(|| now.timestamp());
+        let first_at = schedule.next_at(now)?;
         let digest = blake3::hash(source.as_bytes()).to_hex().to_string();
         Ok(Self {
             source,
@@ -226,6 +233,11 @@ impl Module {
             first_at,
         })
     }
+
+    /// The occurrence to save for this module when it is (re)added at `now`.
+    pub(crate) fn next_at(&self, now: DateTime<Utc>) -> Result<i64> {
+        self.schedule.next_at(now)
+    }
 }
 
 /// Metadata used to skip re-reading and re-hashing a script that did not change.
@@ -233,6 +245,12 @@ impl Module {
 pub(crate) struct Stamp {
     modified: Option<SystemTime>,
     len: u64,
+    // A replacement can keep the size and restore the modification time (tar -x,
+    // rsync -t, cp -p). The change time and inode still distinguish it on Unix.
+    #[cfg(unix)]
+    changed: (i64, i64),
+    #[cfg(unix)]
+    inode: u64,
 }
 
 impl Stamp {
@@ -241,6 +259,10 @@ impl Stamp {
             // A stamp without a modification time cannot prove the file is unchanged.
             modified: metadata.modified().ok(),
             len: metadata.len(),
+            #[cfg(unix)]
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+            #[cfg(unix)]
+            inode: metadata.ino(),
         }
     }
 
@@ -259,6 +281,18 @@ pub struct Scan {
     /// Directory-entry problems that are not tied to a single named script.
     pub warnings: Vec<String>,
     pub(crate) stamps: BTreeMap<String, Stamp>,
+    /// Modules whose content was reused from the previous scan instead of re-read.
+    pub(crate) cached: BTreeSet<String>,
+}
+
+impl Scan {
+    /// Forgets a cached module so the next scan re-reads it and recomputes its
+    /// first occurrence instead of reusing a timestamp captured when it was added.
+    pub fn forget(&mut self, name: &str) {
+        self.modules.remove(name);
+        self.stamps.remove(name);
+        self.cached.remove(name);
+    }
 }
 
 /// Scans the module directory, reusing unchanged modules from a previous scan.
@@ -267,11 +301,10 @@ pub struct Scan {
 /// previous scan, so a periodic rescan does not touch every script.
 pub fn scan(directory: &Path, now: DateTime<Utc>, previous: &Scan) -> Result<Scan> {
     let mut scan = Scan::default();
-    let entries = match fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(scan),
-        Err(error) => return Err(error).with_context(|| format!("read {}", directory.display())),
-    };
+    // A missing directory must be reported, not treated as an empty one: the caller
+    // keeps the saved schedules while the directory is away and resumes afterwards.
+    let entries =
+        fs::read_dir(directory).with_context(|| format!("read {}", directory.display()))?;
 
     for entry in entries {
         let entry = match entry {
@@ -323,6 +356,7 @@ pub fn scan(directory: &Path, now: DateTime<Utc>, previous: &Scan) -> Result<Sca
             && let Some(module) = previous.modules.get(name)
         {
             scan.stamps.insert(name.into(), stamp);
+            scan.cached.insert(name.into());
             scan.modules.insert(name.into(), Arc::clone(module));
             continue;
         }
@@ -568,6 +602,53 @@ mod tests {
         assert_eq!(
             reread.modules["job.rhai"].first_at,
             (start + chrono::Duration::seconds(60)).timestamp()
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_detects_same_length_content_with_a_restored_mtime() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("job.rhai");
+        fs::write(&path, "// schedule: now\nprint(1);")?;
+        let start = Utc.with_ymd_and_hms(2026, 1, 5, 0, 0, 0).unwrap();
+        let first = scan(dir.path(), start, &Scan::default())?;
+        let len = fs::metadata(&path)?.len();
+        let modified = fs::metadata(&path)?.modified()?;
+
+        // Same length and the old modification time, as an archive extraction would leave it.
+        fs::write(&path, "// schedule: now\nprint(2);")?;
+        fs::File::open(&path)?.set_modified(modified)?;
+        assert_eq!(fs::metadata(&path)?.len(), len);
+
+        let second = scan(dir.path(), start, &first)?;
+        assert_eq!(
+            second.modules["job.rhai"].source,
+            "// schedule: now\nprint(2);"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn forgetting_a_module_recomputes_its_first_occurrence() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(
+            dir.path().join("job.rhai"),
+            "// schedule: * * * * *\nprint(1);",
+        )?;
+        let start = Utc.with_ymd_and_hms(2026, 1, 5, 0, 0, 0).unwrap();
+        let first = scan(dir.path(), start, &Scan::default())?;
+        let original = first.modules["job.rhai"].first_at;
+        let later = start + chrono::Duration::seconds(120);
+        let mut cached = scan(dir.path(), later, &first)?;
+        assert_eq!(cached.modules["job.rhai"].first_at, original);
+
+        cached.forget("job.rhai");
+        let refreshed = scan(dir.path(), later, &cached)?;
+        assert_eq!(
+            refreshed.modules["job.rhai"].first_at,
+            later.timestamp() + 60
         );
         Ok(())
     }

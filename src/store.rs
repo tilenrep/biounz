@@ -4,6 +4,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OpenFlags, params};
 
 use crate::module::Scan;
@@ -63,7 +64,7 @@ impl Store {
         Ok(Self(db))
     }
 
-    pub fn reconcile(&mut self, scan: &Scan) -> Result<()> {
+    pub fn reconcile(&mut self, scan: &Scan, now: DateTime<Utc>) -> Result<()> {
         let tx = self.0.transaction()?;
         let mut known = {
             let mut query = tx.prepare("SELECT name, digest FROM schedules")?;
@@ -72,13 +73,22 @@ impl Store {
                 .collect::<rusqlite::Result<BTreeMap<_, _>>>()?
         };
         for (name, module) in &scan.modules {
-            if known.remove(name).as_deref() != Some(module.digest.as_str()) {
-                tx.execute(
-                    "INSERT INTO schedules (name, digest, next_at) VALUES (?1, ?2, ?3)
-                     ON CONFLICT(name) DO UPDATE SET digest = excluded.digest, next_at = excluded.next_at",
-                    params![name, module.digest, module.first_at],
-                )?;
+            if known.remove(name).as_deref() == Some(module.digest.as_str()) {
+                continue;
             }
+            // A cached module keeps the occurrence computed when it was parsed. If the
+            // row was lost or damaged since then, saving that old timestamp would cause
+            // an immediate catch-up run, so compute the occurrence from now instead.
+            let next_at = if scan.cached.contains(name) {
+                module.next_at(now)?
+            } else {
+                module.first_at
+            };
+            tx.execute(
+                "INSERT INTO schedules (name, digest, next_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(name) DO UPDATE SET digest = excluded.digest, next_at = excluded.next_at",
+                params![name, module.digest, next_at],
+            )?;
         }
         for name in known.keys() {
             if !scan.unreadable.contains(name) {
@@ -288,7 +298,7 @@ fn saved_occurrence(store: &Store, name: &str) -> Result<Option<i64>> {
 mod tests {
     use super::*;
     use crate::module::{Language, Module};
-    use chrono::{DateTime, Utc};
+    use std::collections::BTreeSet;
 
     fn at(seconds: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(seconds, 0).unwrap()
@@ -306,13 +316,13 @@ mod tests {
             ..Scan::default()
         };
         let mut store = Store::open(&db, tmp.path())?;
-        store.reconcile(&scan)?;
+        store.reconcile(&scan, at(100))?;
         assert!(store.due(99, &scan)?.is_none());
         assert!(store.claim(&store.due(100, &scan)?.unwrap(), None)?);
         drop(store);
 
         let mut store = Store::open(&db, tmp.path())?;
-        store.reconcile(&scan)?;
+        store.reconcile(&scan, at(200))?;
         assert!(store.due(200, &scan)?.is_none());
         scan.modules.insert(
             "job.rhai".into(),
@@ -323,12 +333,12 @@ mod tests {
             )?
             .into(),
         );
-        store.reconcile(&scan)?;
+        store.reconcile(&scan, at(200))?;
         let due = store.due(200, &scan)?.unwrap();
         assert!(store.claim(&due, None)?);
         assert!(!store.claim(&due, None)?);
-        store.reconcile(&Scan::default())?;
-        store.reconcile(&scan)?;
+        store.reconcile(&Scan::default(), at(300))?;
+        store.reconcile(&scan, at(300))?;
         assert!(store.due(201, &scan)?.is_some());
         Ok(())
     }
@@ -345,7 +355,7 @@ mod tests {
             ..Scan::default()
         };
         let mut store = Store::open(&db, tmp.path())?;
-        store.reconcile(&scan)?;
+        store.reconcile(&scan, at(1))?;
         assert!(store.due(59, &scan)?.is_none());
         drop(store);
 
@@ -353,7 +363,7 @@ mod tests {
         let module = Module::parse("// schedule: * * * * *".into(), Language::Rhai, at(350))?;
         let next = module.schedule.next_after(at(350))?;
         scan.modules.insert("job.rhai".into(), module.into());
-        store.reconcile(&scan)?;
+        store.reconcile(&scan, at(350))?;
         let overdue = store.due(350, &scan)?.unwrap();
         assert_eq!(overdue.at, 60);
         assert!(store.claim(&overdue, next)?);
@@ -374,7 +384,7 @@ mod tests {
                 Module::parse("// schedule: now".into(), Language::Rhai, at(100))?.into(),
             );
         }
-        store.reconcile(&scan)?;
+        store.reconcile(&scan, at(100))?;
         let completed = store.due(100, &scan)?.unwrap();
         assert_eq!(completed.name, "completed.rhai");
         assert!(store.claim(&completed, None)?);
@@ -387,18 +397,44 @@ mod tests {
             unreadable: scan.modules.keys().cloned().collect(),
             ..Scan::default()
         };
-        store.reconcile(&healthy)?;
+        store.reconcile(&healthy, at(200))?;
         let due = store.due(200, &healthy)?.unwrap();
         assert_eq!(due.name, "healthy.rhai");
         assert!(store.claim(&due, None)?);
         assert!(store.due(200, &healthy)?.is_none());
 
-        store.reconcile(&scan)?;
+        store.reconcile(&scan, at(300))?;
         let pending = store.due(300, &scan)?.unwrap();
         assert_eq!(pending.name, "pending.rhai");
         assert_eq!(pending.at, 100);
         assert!(store.claim(&pending, None)?);
         assert!(store.due(300, &scan)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_row_is_reinserted_with_a_fresh_occurrence() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut store = Store::open(&tmp.path().join("test.sqlite3"), tmp.path())?;
+        // The module was parsed at second 100, so its cached first occurrence is 120.
+        let scan = Scan {
+            modules: BTreeMap::from([(
+                "job.rhai".to_owned(),
+                Module::parse("// schedule: * * * * *".into(), Language::Rhai, at(100))?.into(),
+            )]),
+            cached: BTreeSet::from(["job.rhai".to_owned()]),
+            ..Scan::default()
+        };
+        store.reconcile(&scan, at(100))?;
+        assert_eq!(saved_occurrence(&store, "job.rhai")?, Some(120));
+
+        store.0.execute(
+            "UPDATE schedules SET digest = 'stale', next_at = 1 WHERE name = 'job.rhai'",
+            [],
+        )?;
+        // Repairing the row long after the cached occurrence must not run it again now.
+        store.reconcile(&scan, at(350))?;
+        assert_eq!(saved_occurrence(&store, "job.rhai")?, Some(360));
         Ok(())
     }
 
@@ -414,7 +450,7 @@ mod tests {
             ..Scan::default()
         };
         let mut store = Store::open(&db, tmp.path())?;
-        store.reconcile(&scan)?;
+        store.reconcile(&scan, at(100))?;
         store.record_run(
             "job.rhai",
             &RunRecord {
@@ -449,7 +485,7 @@ mod tests {
             ..Scan::default()
         };
         let mut store = Store::open(&db, tmp.path())?;
-        store.reconcile(&scan)?;
+        store.reconcile(&scan, at(100))?;
         drop(store);
 
         let saved = read_schedules(&db)?;
