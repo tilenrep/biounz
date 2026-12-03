@@ -2,3 +2,6 @@
 /.moduled/
 /modules/*
 !/modules/.gitkeep
+
+# pilot is its own Cargo workspace
+/pilot/target/
