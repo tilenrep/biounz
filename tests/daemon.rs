@@ -26,6 +26,29 @@ impl Daemon {
         ))
     }
 
+    #[cfg(target_os = "linux")]
+    fn start_with_stdout(root: &Path, stdout: fs::File) -> Result<Self> {
+        use std::process::Stdio;
+
+        Ok(Self(
+            Command::new(env!("CARGO_BIN_EXE_moduled"))
+                .current_dir(root)
+                .env("PATH", "")
+                .stdout(Stdio::from(stdout))
+                .spawn()?,
+        ))
+    }
+
+    #[cfg(unix)]
+    fn start_with_path(root: &Path, path: &str) -> Result<Self> {
+        Ok(Self(
+            Command::new(env!("CARGO_BIN_EXE_moduled"))
+                .current_dir(root)
+                .env("PATH", path)
+                .spawn()?,
+        ))
+    }
+
     fn wait_for_file(&mut self, path: &Path) -> Result<()> {
         let deadline = Instant::now() + TIMEOUT;
         loop {
@@ -143,6 +166,75 @@ fn run_check(root: &Path) -> Result<Output> {
         .env("PATH", "")
         .arg("--check")
         .output()?)
+}
+
+#[cfg(unix)]
+fn send_signal(pid: u32, signal: &str) -> Result<()> {
+    let status = Command::new("kill")
+        .args([signal, &pid.to_string()])
+        .status()?;
+    ensure!(status.success(), "could not send {signal} to {pid}");
+    Ok(())
+}
+
+/// Whether a non-zombie process still belongs to the process group.
+///
+/// `kill -0` succeeds for a zombie, and a killed group can stay visible until the
+/// reaper runs, so inspect each process's state instead.
+#[cfg(target_os = "linux")]
+fn process_group_is_alive(group: u32) -> Result<bool> {
+    for entry in fs::read_dir("/proc")? {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => continue,
+        };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        let stat = match fs::read_to_string(entry.path().join("stat")) {
+            Ok(stat) => stat,
+            Err(_) => continue, // The process exited between listing and reading.
+        };
+        // Format: pid (comm) state ppid pgrp ...; comm may contain spaces or parentheses.
+        let Some((_, rest)) = stat.rsplit_once(") ") else {
+            continue;
+        };
+        let mut fields = rest.split_whitespace();
+        let state = fields.next().unwrap_or_default();
+        let _ppid = fields.next();
+        let pgrp = fields.next().unwrap_or_default();
+        if pgrp.parse::<u32>().ok() == Some(group) && !matches!(state, "Z" | "X") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn process_group_is_alive(group: u32) -> Result<bool> {
+    Ok(Command::new("kill")
+        .args(["-0", &format!("-{group}")])
+        .stderr(std::process::Stdio::null())
+        .status()?
+        .success())
+}
+
+/// Kills a leftover process group if a test fails before the daemon does.
+#[cfg(unix)]
+struct ProcessGroup(u32);
+
+#[cfg(unix)]
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        let _ = Command::new("kill")
+            .args(["-KILL", &format!("-{}", self.0)])
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
 }
 
 #[test]
@@ -469,6 +561,146 @@ fn shutdown_terminates_a_job_that_outlives_the_grace_period() -> Result<()> {
         ensure!(
             Instant::now() < deadline,
             "child process {pid} survived shutdown"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_panicking_worker_does_not_wedge_the_scheduler() -> Result<()> {
+    if !Path::new("/dev/full").exists() {
+        return Ok(());
+    }
+    let root = tempfile::tempdir()?;
+    let modules = root.path().join("modules");
+    fs::create_dir(&modules)?;
+    // Rhai's print uses println!, which panics when stdout cannot be written.
+    deploy_source(
+        &modules,
+        "a-print.rhai",
+        "// schedule: now\nprint(\"the worker will panic\");\n",
+    )?;
+    deploy(&modules, "b-after.rhai", "after-panic", "ran")?;
+    let full = fs::OpenOptions::new().write(true).open("/dev/full")?;
+    let mut daemon = Daemon::start_with_stdout(root.path(), full)?;
+    daemon.wait_for(&root.path().join("after-panic"), "ran\n")?;
+    // The panic is recorded as a failed run during this daemon run.
+    daemon.stop_with(false)
+}
+
+#[test]
+fn a_missing_modules_directory_keeps_schedules_and_resumes() -> Result<()> {
+    use rusqlite::Connection;
+
+    let root = tempfile::tempdir()?;
+    let modules = root.path().join("modules");
+    fs::create_dir(&modules)?;
+    let output = root.path().join("output");
+    deploy(&modules, "job.rhai", "output", "ran")?;
+    let mut daemon = Daemon::start(root.path())?;
+    daemon.wait_for(&output, "ran\n")?;
+
+    let away = root.path().join("modules.away");
+    fs::rename(&modules, &away)?;
+    thread::sleep(Duration::from_secs(6));
+    {
+        let db = Connection::open(root.path().join(".moduled/schedule.sqlite3"))?;
+        let (saved, last_run): (i64, Option<i64>) = db.query_row(
+            "SELECT COUNT(*), MAX(last_run) FROM schedules WHERE name = 'job.rhai'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(saved, 1, "a missing modules directory removed the schedule");
+        assert!(last_run.is_some(), "the run history was removed");
+    }
+
+    fs::rename(&away, &modules)?;
+    let ready = root.path().join("ready");
+    deploy(&modules, "ready.rhai", "ready", "resumed")?;
+    daemon.wait_for(&ready, "resumed\n")?;
+    daemon.stop()?;
+    // The unchanged `now` module stays consumed instead of running again.
+    assert_eq!(fs::read_to_string(output)?, "ran\n");
+    Ok(())
+}
+
+#[test]
+fn an_out_of_range_now_occurrence_runs_the_module_again() -> Result<()> {
+    use rusqlite::{Connection, params};
+
+    let root = tempfile::tempdir()?;
+    let modules = root.path().join("modules");
+    fs::create_dir(&modules)?;
+    let output = root.path().join("output");
+    deploy(&modules, "job.rhai", "output", "ran")?;
+    let mut daemon = Daemon::start(root.path())?;
+    daemon.wait_for(&output, "ran\n")?;
+    daemon.stop()?;
+
+    let db = Connection::open(root.path().join(".moduled/schedule.sqlite3"))?;
+    db.execute(
+        "UPDATE schedules SET next_at = ?1 WHERE name = 'job.rhai'",
+        params![-99_999_999_999_999_999_i64],
+    )?;
+    drop(db);
+
+    let mut daemon = Daemon::start(root.path())?;
+    daemon.wait_for(&output, "ran\nran\n")?;
+    daemon.stop()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_second_shutdown_signal_kills_the_active_process_group() -> Result<()> {
+    if !Path::new("/bin/sh").exists() {
+        return Ok(());
+    }
+    let root = tempfile::tempdir()?;
+    let modules = root.path().join("modules");
+    fs::create_dir(&modules)?;
+    fs::write(
+        modules.join("long.rhai"),
+        "// schedule: now\nrun_command(\"/bin/sh\", [\"-c\", \"echo $$ > ../child.pid; sleep 60\"]);\n",
+    )?;
+    let mut daemon = Daemon::start_with_path(
+        root.path(),
+        &std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
+    )?;
+    let pidfile = root.path().join("child.pid");
+    daemon.wait_for_file(&pidfile)?;
+    let pid: u32 = fs::read_to_string(&pidfile)?.trim().parse()?;
+    let _group = ProcessGroup(pid);
+    ensure!(
+        process_group_is_alive(pid)?,
+        "the child process group {pid} did not start"
+    );
+
+    send_signal(daemon.0.id(), "-TERM")?;
+    thread::sleep(Duration::from_millis(300));
+    send_signal(daemon.0.id(), "-TERM")?;
+
+    let deadline = Instant::now() + TIMEOUT;
+    let status = loop {
+        if let Some(status) = daemon.0.try_wait()? {
+            break status;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "daemon did not exit after the second signal"
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+    ensure!(status.code() == Some(130), "daemon exited with {status}");
+
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if !process_group_is_alive(pid)? {
+            return Ok(());
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "a live process from group {pid} survived the second signal"
         );
         thread::sleep(Duration::from_millis(25));
     }
